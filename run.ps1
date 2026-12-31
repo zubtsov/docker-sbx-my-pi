@@ -24,7 +24,9 @@ param(
     [string]$VoiceVolume = "my-pi-voice-data",
     [string]$Provider = "",
     [string]$Model = "",
+    [string]$ApiKeyEnv = "",
     [string]$MetaApiKeyEnv = "",
+    [string]$ProviderHost = "",
     [switch]$NoGpu,
     [switch]$NoOpen
 )
@@ -63,8 +65,8 @@ function ConvertTo-SandboxPath([string]$HostPath) {
 
 function Get-SbxSecretSummary([string]$SandboxName) {
     $result = [ordered]@{
-        ServiceNames = @()
-        MetaKeyEnv   = ""
+        ServiceNames  = @()
+        CustomSecrets = @()
     }
     $raw = (sbx secret ls --json 2>$null) -join ""
     if (-not $raw -or -not $raw.Trim().StartsWith("{")) {
@@ -84,24 +86,49 @@ function Get-SbxSecretSummary([string]$SandboxName) {
         )
     }
     if ($parsed.custom_secrets) {
-        $metaSecrets = @(
+        $result.CustomSecrets = @(
             $parsed.custom_secrets |
-                Where-Object {
-                    ($_.scope -eq "global" -or $_.scope -eq $SandboxName) -and
-                    $_.env -and
-                    ($_.targets -contains "api.meta.ai")
+                Where-Object { ($_.scope -eq "global" -or $_.scope -eq $SandboxName) -and $_.env -and $_.targets } |
+                ForEach-Object {
+                    [pscustomobject]@{
+                        Env     = [string]$_.env
+                        Targets = @($_.targets | ForEach-Object { [string]$_ })
+                        Scope   = [string]$_.scope
+                    }
                 }
         )
-        # Prefer sandbox-scoped over global, and Pi's native META_API_KEY over MODEL_API_KEY.
-        $preferred = $metaSecrets |
-            Sort-Object @{ Expression = { if ($_.scope -eq $SandboxName) { 0 } else { 1 } } },
-                        @{ Expression = { if ($_.env -eq "META_API_KEY") { 0 } elseif ($_.env -eq "MODEL_API_KEY") { 1 } else { 2 } } } |
-            Select-Object -First 1
-        if ($preferred) {
-            $result.MetaKeyEnv = [string]$preferred.env
-        }
     }
     return [pscustomobject]$result
+}
+
+function Find-CustomSecretEnv(
+    $SecretSummary,
+    [string]$ProviderHost,
+    [string[]]$PreferredEnvs,
+    [string]$SandboxName
+) {
+    if (-not $ProviderHost) { return "" }
+    $secretMatches = @($SecretSummary.CustomSecrets | Where-Object { $_.Targets -contains $ProviderHost })
+    if ($secretMatches.Count -eq 0) { return "" }
+    $preferred = @($PreferredEnvs)
+    $preferredCount = $preferred.Count
+    $ranked = $secretMatches |
+        Sort-Object @{ Expression = { if ($_.Scope -eq $SandboxName) { 0 } else { 1 } } },
+                    @{ Expression = { $idx = [array]::IndexOf($preferred, $_.Env); if ($idx -ge 0) { $idx } else { $preferredCount + 1 } } } |
+        Select-Object -First 1
+    return [string]$ranked.Env
+}
+
+function Test-KitArgument([string]$Reference, [string]$Name) {
+    $raw = (sbx kit inspect $Reference --format json 2>$null) -join ""
+    if (-not $raw -or -not $raw.Trim().StartsWith("{")) { return $false }
+    try {
+        $parsed = $raw | ConvertFrom-Json
+        if (-not $parsed.args) { return $false }
+        return ($parsed.args.PSObject.Properties.Name -contains $Name)
+    } catch {
+        return $false
+    }
 }
 
 function Set-PiDefaultProvider(
@@ -109,13 +136,15 @@ function Set-PiDefaultProvider(
     [string]$ProviderName,
     [string]$ModelName,
     [string]$ApiKeyEnv,
-    [bool]$Force
+    [string]$NativeKeyEnv = "",
+    [bool]$Force = $false
 ) {
     $payload = [ordered]@{
-        provider  = $ProviderName
-        model     = $ModelName
-        apiKeyEnv = $ApiKeyEnv
-        force     = $Force
+        provider     = $ProviderName
+        model        = $ModelName
+        apiKeyEnv    = $ApiKeyEnv
+        nativeKeyEnv = $NativeKeyEnv
+        force        = $Force
     } | ConvertTo-Json -Compress
     $payloadB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($payload))
     $nodeScript = @"
@@ -136,15 +165,15 @@ function readJson(filePath) {
 }
 
 let changed = false;
-if (cfg.provider === "meta" && cfg.apiKeyEnv && cfg.apiKeyEnv !== "META_API_KEY") {
+if (cfg.provider && cfg.apiKeyEnv && cfg.apiKeyEnv !== cfg.nativeKeyEnv) {
   const modelsPath = path.join(agentDir, "models.json");
   const models = readJson(modelsPath);
   if (!models["`$schema"]) models["`$schema"] = "https://pi.dev/schemas/models.schema.json";
   if (!models.providers || typeof models.providers !== "object") models.providers = {};
-  const meta = models.providers.meta && typeof models.providers.meta === "object" ? models.providers.meta : {};
-  if (cfg.force || !meta.apiKey) {
-    meta.apiKey = "`$" + cfg.apiKeyEnv;
-    models.providers.meta = meta;
+  const providerEntry = models.providers[cfg.provider] && typeof models.providers[cfg.provider] === "object" ? models.providers[cfg.provider] : {};
+  if (cfg.force || !providerEntry.apiKey) {
+    providerEntry.apiKey = "`$" + cfg.apiKeyEnv;
+    models.providers[cfg.provider] = providerEntry;
     fs.writeFileSync(modelsPath, JSON.stringify(models, null, 2) + "\n", "utf8");
     changed = true;
   }
@@ -1256,27 +1285,57 @@ if (($sources -notcontains "*") -and ($sources -notcontains $kitPrefix)) {
 }
 
 # Resolve default LLM provider from explicit flags or existing sbx secrets.
+$providerPresets = @{
+    meta       = @{ Model = "muse-ember-1.1"; Host = "api.meta.ai"; NativeKeyEnv = "META_API_KEY"; KeyEnvs = @("META_API_KEY", "MODEL_API_KEY") }
+    deepseek   = @{ Model = "deepseek-flash"; Host = "api.deepseek.com"; NativeKeyEnv = "DEEPSEEK_API_KEY"; KeyEnvs = @("DEEPSEEK_API_KEY") }
+    anthropic  = @{ Model = ""; Host = "api.anthropic.com"; NativeKeyEnv = "ANTHROPIC_API_KEY"; KeyEnvs = @("ANTHROPIC_API_KEY") }
+    openai     = @{ Model = ""; Host = "api.openai.com"; NativeKeyEnv = "OPENAI_API_KEY"; KeyEnvs = @("OPENAI_API_KEY") }
+    google     = @{ Model = ""; Host = "generativelanguage.googleapis.com"; NativeKeyEnv = "GEMINI_API_KEY"; KeyEnvs = @("GEMINI_API_KEY") }
+    openrouter = @{ Model = ""; Host = "openrouter.ai"; NativeKeyEnv = "OPENROUTER_API_KEY"; KeyEnvs = @("OPENROUTER_API_KEY") }
+    groq       = @{ Model = ""; Host = "api.groq.com"; NativeKeyEnv = "GROQ_API_KEY"; KeyEnvs = @("GROQ_API_KEY") }
+    xai        = @{ Model = ""; Host = "api.x.ai"; NativeKeyEnv = "XAI_API_KEY"; KeyEnvs = @("XAI_API_KEY") }
+}
 $secretSummary = Get-SbxSecretSummary -SandboxName $Sandbox
 $hasAnthropicSecret = $secretSummary.ServiceNames -contains "anthropic"
 $hasOtherLlmSecret = @($secretSummary.ServiceNames | Where-Object { $_ -in @("openai", "google", "openrouter", "groq", "mistral", "nebius", "xai") }).Count -gt 0
-$explicitProviderConfig = [bool]($Provider -or $Model -or $MetaApiKeyEnv)
-$resolvedMetaKeyEnv = if ($MetaApiKeyEnv) { $MetaApiKeyEnv } else { $secretSummary.MetaKeyEnv }
+$requestedApiKeyEnv = if ($ApiKeyEnv) { $ApiKeyEnv } elseif ($MetaApiKeyEnv) { $MetaApiKeyEnv } else { "" }
+$explicitProviderConfig = [bool]($Provider -or $Model -or $requestedApiKeyEnv -or $ProviderHost)
 $resolvedProvider = $Provider
 $resolvedModel = $Model
+$resolvedProviderHost = $ProviderHost
+$resolvedApiKeyEnv = $requestedApiKeyEnv
+
 if (-not $resolvedProvider) {
-    if ($MetaApiKeyEnv -or ($resolvedMetaKeyEnv -and -not $hasAnthropicSecret)) {
+    if ($requestedApiKeyEnv -or $resolvedProviderHost) {
         $resolvedProvider = "meta"
+    } elseif (-not $hasAnthropicSecret) {
+        foreach ($candidate in @("meta", "deepseek", "anthropic", "openai", "google", "openrouter", "groq", "xai")) {
+            $candidatePreset = $providerPresets[$candidate]
+            $foundEnv = Find-CustomSecretEnv -SecretSummary $secretSummary -ProviderHost $candidatePreset.Host -PreferredEnvs $candidatePreset.KeyEnvs -SandboxName $Sandbox
+            if ($foundEnv) {
+                $resolvedProvider = $candidate
+                break
+            }
+        }
     }
 }
-if ($resolvedProvider -eq "meta" -and -not $resolvedModel) {
-    $resolvedModel = "muse-ember-1.1"
+
+$resolvedPreset = if ($resolvedProvider -and $providerPresets.ContainsKey($resolvedProvider)) { $providerPresets[$resolvedProvider] } else { $null }
+if ($resolvedPreset) {
+    if (-not $resolvedModel) { $resolvedModel = [string]$resolvedPreset.Model }
+    if (-not $resolvedProviderHost) { $resolvedProviderHost = [string]$resolvedPreset.Host }
+}
+if ($resolvedProvider -and $resolvedProviderHost -and -not $resolvedApiKeyEnv) {
+    $preferredKeyEnvs = if ($resolvedPreset) { @($resolvedPreset.KeyEnvs) } else { @() }
+    $resolvedApiKeyEnv = Find-CustomSecretEnv -SecretSummary $secretSummary -ProviderHost $resolvedProviderHost -PreferredEnvs $preferredKeyEnvs -SandboxName $Sandbox
 }
 
 # Create sandbox from ghcr.io/zubtsov/my-pi:latest if not present.
+$kitRef = "ghcr.io/zubtsov/my-pi:latest"
 $targetWs = if ($Workspace) { (Resolve-Path $Workspace).Path } else { (Get-Location).Path }
 $sandboxEntry = Get-SandboxEntry -Name $Sandbox
 if (-not $sandboxEntry) {
-    Write-Host "Creating sandbox '$Sandbox' from ghcr.io/zubtsov/my-pi:latest ($targetWs)..."
+    Write-Host "Creating sandbox '$Sandbox' from $kitRef ($targetWs)..."
     $createArgs = @("create", "--no-progress")
     # Avoid interactive Anthropic credential prompt when using another provider or no anthropic secret is stored.
     if (-not $hasAnthropicSecret -or ($resolvedProvider -and $resolvedProvider -ne "anthropic")) {
@@ -1287,9 +1346,12 @@ if (-not $sandboxEntry) {
         "--name", $Sandbox,
         "--kit-arg", "host_browser_port=$BrowserPort",
         "--kit-arg", "js_wait_timeout=$($JsWaitTimeout.ToString('0.###', $invCulture))",
-        "--kit-arg", "js_wait_quiet=$($JsWaitQuiet.ToString('0.###', $invCulture))",
-        "ghcr.io/zubtsov/my-pi:latest", $targetWs
+        "--kit-arg", "js_wait_quiet=$($JsWaitQuiet.ToString('0.###', $invCulture))"
     )
+    if ($resolvedProviderHost -and (Test-KitArgument -Reference $kitRef -Name "model_provider_host")) {
+        $createArgs += @("--kit-arg", "model_provider_host=$resolvedProviderHost")
+    }
+    $createArgs += @($kitRef, $targetWs)
     & sbx @createArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     sbx policy allow network --sandbox $Sandbox --protocol tcp,udp "**" | Out-Null
@@ -1305,8 +1367,10 @@ if (-not $sandboxEntry) {
 }
 
 # sbx normalizes host.docker.internal:<port> to localhost:<port> during policy checks,
-# so ensure localhost:$BrowserPort and registry.npmjs.org are allowed even for pre-existing sandboxes.
-foreach ($policyTarget in @("localhost:$BrowserPort", "registry.npmjs.org")) {
+# so ensure localhost:$BrowserPort, registry.npmjs.org and the provider host are allowed even for pre-existing sandboxes.
+$policyTargets = @("localhost:$BrowserPort", "registry.npmjs.org")
+if ($resolvedProviderHost) { $policyTargets += $resolvedProviderHost }
+foreach ($policyTarget in $policyTargets) {
     if ((Invoke-NativeQuiet -FilePath "sbx" -Arguments @("policy", "check", "network", "--sandbox", $Sandbox, $policyTarget)) -ne 0) {
         sbx policy allow network --sandbox $Sandbox $policyTarget | Out-Null
         if ($LASTEXITCODE -ne 0) {
@@ -1365,14 +1429,21 @@ $watchdogPid = Start-DetachedCleanup -CleanupScript $cleanupScript -StateFile $s
 $children = @()
 $treatCtrlCAsInput = $false
 try {
-    if ($resolvedProvider -eq "meta") {
-        if ($resolvedMetaKeyEnv) {
-            Set-PiDefaultProvider -SandboxName $Sandbox -ProviderName "meta" -ModelName $resolvedModel -ApiKeyEnv $resolvedMetaKeyEnv -Force $explicitProviderConfig
+    if ($resolvedProvider) {
+        if ($resolvedProviderHost -and $resolvedApiKeyEnv) {
+            $resolvedNativeKeyEnv = if ($resolvedPreset) { [string]$resolvedPreset.NativeKeyEnv } else { "" }
+            Set-PiDefaultProvider -SandboxName $Sandbox -ProviderName $resolvedProvider -ModelName $resolvedModel -ApiKeyEnv $resolvedApiKeyEnv -NativeKeyEnv $resolvedNativeKeyEnv -Force $explicitProviderConfig
         } else {
-            Write-Host "Note: No api.meta.ai secret found in sbx. Add your token with:"
-            Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
+            $suggestHost = if ($resolvedProviderHost) { $resolvedProviderHost } else { "api.example.com" }
+            $suggestEnv = if ($resolvedApiKeyEnv) { $resolvedApiKeyEnv } else { "MODEL_API_KEY" }
+            if (-not $resolvedApiKeyEnv -and $resolvedPreset) {
+                $presetKeyEnvs = @($resolvedPreset.KeyEnvs)
+                if ($presetKeyEnvs.Count -gt 0) { $suggestEnv = [string]$presetKeyEnvs[0] }
+            }
+            Write-Host "Note: No custom secret found for provider '$resolvedProvider' ($suggestHost). Add your token with:"
+            Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host $suggestHost --env $suggestEnv --header Authorization --value-stdin"
         }
-    } elseif (-not $hasAnthropicSecret -and -not $hasOtherLlmSecret -and -not $resolvedProvider) {
+    } elseif (-not $hasAnthropicSecret -and -not $hasOtherLlmSecret) {
         Write-Host "Note: No LLM provider secret found in sbx. To use Meta Muse Ember 1.1, run:"
         Write-Host "  'YOUR_TOKEN' | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin"
     }

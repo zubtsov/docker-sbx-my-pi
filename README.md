@@ -10,9 +10,9 @@ Only **Docker** and **Google Chrome** need to be installed on the host.
 
 | Requirement | Notes |
 |---|---|
-| **Docker** | Docker Desktop running with the `docker` CLI on `PATH`. Also needs the Docker Sandboxes CLI (`sbx`) — [`run.ps1`](run.ps1) installs `Docker.sbx` automatically via `winget` if it is missing. |
-| **Google Chrome** | Standard desktop installation (`chrome.exe`). Launched directly with `--remote-debugging-port=9222` and a persistent profile folder (`<workspace>\.host-browser`). |
-| **PowerShell** (for [`run.ps1`](run.ps1)) | Built-in Windows PowerShell 5.1+ (used by the Option 2 one-liner). Option 1 (`sbx` directly) has no PowerShell requirement. |
+| **Docker** | Docker Desktop running with the `docker` CLI on `PATH`. Also needs the Docker Sandboxes CLI (`sbx`) — [`run.ps1`](run.ps1) installs `Docker.sbx` automatically via `winget` on Windows; on macOS `brew trust docker/tap && brew install docker/tap/sbx`. |
+| **Google Chrome** | Standard desktop installation (`chrome.exe` on Windows, `/Applications/Google Chrome.app` on macOS). Launched directly with `--remote-debugging-port=9222` and a persistent profile folder (`<workspace>\.host-browser`). |
+| **PowerShell** (for [`run.ps1`](run.ps1), Windows only) | Built-in Windows PowerShell 5.1+ (used by the Option 2 one-liner). Option 1 (`sbx` directly) and [macOS setup](#macos-setup-homebrew) have no PowerShell requirement. |
 
 ### Optional
 
@@ -85,7 +85,7 @@ C4Context
 
     SystemDb_Ext(workspace, "Project Workspace", "Host directory mounted into sandbox")
 
-    System_Ext(llm, "LLM Provider APIs", "Anthropic API or Meta api.meta.ai")
+    System_Ext(llm, "LLM Provider APIs", "Anthropic, Meta api.meta.ai, DeepSeek api.deepseek.com, etc.")
 
     Rel(developer, myPi, "Runs launcher; uses Pi Web", "PowerShell / :7860")
     Rel(myPi, sbx, "Creates / configures sandbox")
@@ -119,7 +119,7 @@ C4Container
     }
 
     ContainerDb_Ext(workspace, "Project Workspace", "Host bind mount", "Project files edited by Pi")
-    System_Ext(llm, "LLM Provider API", "External HTTPS API", "Anthropic API or Meta api.meta.ai")
+    System_Ext(llm, "LLM Provider API", "External HTTPS API", "Anthropic, Meta api.meta.ai, DeepSeek api.deepseek.com, etc.")
     System_Ext(sbx, "Docker Sandboxes (sbx)", "CLI and runtime", "Pulls kit images, creates / runs sandbox, secrets, policy and port publishing")
     Person(developer, "Developer", "Windows user of Pi")
 
@@ -158,7 +158,7 @@ C4Component
 
     Container_Boundary(piSandbox, "Pi Sandbox Container") {
         Component(piWeb, "Pi Web", "@agegr/pi-web by sbx-pi-web mixin", "Serves browser UI/API on sandbox port 30141 and starts sessions")
-        Component(piAgent, "Pi Coding Agent", "Node.js / Pi CLI", "Runs model calls (Anthropic/Meta), shell tools and workspace edits; reads provider config")
+        Component(piAgent, "Pi Coding Agent", "Node.js / Pi CLI", "Runs model calls (Anthropic, Meta, DeepSeek, etc.), shell tools and workspace edits; reads provider config")
         Component(hostBrowserMcp, "host-browser-cdp-mcp.mjs + chrome-devtools-mcp", "Node 24 stdio MCP server", "Local CDP Host-header shim, per-origin random click/navigation delays (1-2s), and official Chrome DevTools MCP")
         Component(clipboardBridge, "Clipboard Bridge", "sbx/pi workload utility", "Bridges clipboard between host and sandbox")
     }
@@ -193,6 +193,45 @@ C4Component
    sbx settings set kit.allowedSources '["docker.io/","dhi.io/","ghcr.io/zubtsov/"]'
    sbx run ghcr.io/zubtsov/my-pi:latest .
    ```
+
+### macOS / Linux setup (Homebrew)
+
+[`run.ps1`](run.ps1) is Windows PowerShell only. On macOS/Linux run [`scripts/launch-locally.sh`](scripts/launch-locally.sh), which installs `sbx` if missing, signs in, starts host Chrome with a persistent CDP profile, reads the provider API key from `.env` (parsed, never sourced) into the `sbx` secret store, creates the sandbox from `ghcr.io/zubtsov/my-pi:latest`, allows the provider host, configures Pi for the selected provider (default `meta/muse-ember-1.1`; `PROVIDER=deepseek` selects `deepseek/deepseek-flash`), starts Pi Web and opens it.
+
+```bash
+scripts/launch-locally.sh
+```
+
+Everything is defaulted and overridable via environment variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WORKSPACE` | `$PWD` | Project directory mounted into the sandbox |
+| `SANDBOX` | `my-pi` | Sandbox name |
+| `KIT` | `ghcr.io/zubtsov/my-pi:latest` | Kit image reference |
+| `BROWSER_PORT` | `9222` | Host Chrome CDP port |
+| `BROWSER_PROFILE` | `$WORKSPACE/.host-browser` | Chrome profile directory |
+| `CHROME_BIN` | auto-detect | Chrome executable |
+| `NO_CHROME` | `0` | `1` skips starting/checking Chrome |
+| `ENV_FILE` | `$WORKSPACE/.env` | File to read the API key from |
+| `PROVIDER` | `meta` | Pi provider (`meta`, `deepseek`, `openai`, `anthropic`, `google`, `openrouter`, `groq`, `xai`) |
+| `MODEL` | preset (`muse-ember-1.1`, `deepseek-flash`) | Pi model; required for providers without a preset |
+| `API_KEY_ENV` / `META_KEY_ENV` | per provider (`META_API_KEY` preferred, else `MODEL_API_KEY`; `DEEPSEEK_API_KEY`, …) | Env var read from `.env` and used as the sbx secret placeholder; `META_KEY_ENV` is also supported |
+| `SECRET_HOST` / `SECRET_HEADER` | per provider (`api.meta.ai`, `api.deepseek.com`, …) / `Authorization` | Custom secret target |
+| `MODEL_PROVIDER_HOST` | `$SECRET_HOST` | Host allowed in the sandbox network policy (kit arg and sbx policy) |
+| `SKIP_SECRET` | `0` | `1` reuses the existing sbx secret |
+| `POLICY_PRESET` | `balanced` | Global sbx policy on first run |
+| `POLICY_ALLOW` | `$MODEL_PROVIDER_HOST` | Extra egress hosts (space-separated, no wildcard) |
+| `PI_WEB` / `PI_WEB_PORT` / `UI_PORT` | `1` / `30141` / `30141` | Pi Web toggle and ports |
+| `PI_WEB_LOG` | `$TMPDIR/my-pi-piweb-$SANDBOX.log` | Pi Web log file |
+| `OPEN_UI` | `1` | Open Pi Web after launch |
+| `ATTACH` | `0` | `1` attaches to the Pi TUI (`sbx run --name $SANDBOX`) |
+
+Notes:
+
+- The `anthropic` credential warning during `sbx create` is harmless when using a custom provider secret such as Meta or DeepSeek.
+- In non-interactive `sbx exec`, close stdin for `pi -p` runs: `sbx exec my-pi bash -lc 'pi -p "..."' < /dev/null`.
+- The bash launcher does not start the voice containers (`run.ps1`): `ghcr.io/zubtsov/local-speech-server` and `ghcr.io/zubtsov/pi-web-voice` are currently `linux/amd64` only.
 
 ### Option 2: Full stack with Voice UI one-liner (`run.ps1`) — Docker & Chrome only on host!
 
@@ -234,6 +273,7 @@ Replace `9222` if you overrode `host_browser_port` / `-BrowserPort`, or replace 
 | `click_delay_max` | `2.0` | Maximum random pause (seconds) between consecutive clicks/navigations on the same website origin |
 | `js_wait_timeout` | `5.0` | Maximum seconds to wait after navigations/clicks/Enter for dynamic JS content (e.g. Google AI Overview, SPAs) to settle (`0` disables) |
 | `js_wait_quiet` | `0.8` | Quiet DOM/resource window (seconds) after `document.readyState === "complete"` before returning early |
+| `model_provider_host` | `api.meta.ai` | LLM provider API host allowed in the sandbox network policy (e.g. `api.meta.ai`, `api.deepseek.com`, `api.openai.com`) |
 
 Override when running multiple isolated instances:
 
@@ -241,26 +281,62 @@ Override when running multiple isolated instances:
 sbx create --name my-pi-2 --kit-arg host_browser_port=9223 ghcr.io/zubtsov/my-pi:latest /path/to/workspace
 ```
 
-### Using Meta Model API (`muse-ember-1.1`) instead of Anthropic
+### Configurable model providers (Meta, DeepSeek, …)
 
-Store your Meta API token once in `sbx` (avoid pasting raw keys into shell history):
+Pi ships built-in providers such as `meta`, `deepseek`, `anthropic`, `openai`, `google`, `openrouter`, `groq` and `xai`. The launchers store your key as a custom `sbx` secret, allow the provider host through the sandbox network policy, and point Pi at the chosen provider and model.
+
+**Meta (`muse-ember-1.1`, default):**
 
 ```powershell
 "YOUR_META_TOKEN" | sbx secret set-custom --host api.meta.ai --env META_API_KEY --header Authorization --value-stdin
 ```
 
-`run.ps1` detects `META_API_KEY` (or `MODEL_API_KEY`) targeting `api.meta.ai`, skips the interactive `sbx create` Anthropic prompt (`--no-input`), and configures Pi's `~/.pi/agent/settings.json` (plus `~/.pi/agent/models.json` when using `MODEL_API_KEY`) to default to `meta/muse-ember-1.1`. You can also pass `-Provider meta -Model muse-ember-1.1` (and `-MetaApiKeyEnv MODEL_API_KEY`) when running `run.ps1` directly.
+```bash
+# .env contains MODEL_API_KEY=... or META_API_KEY=...
+scripts/launch-locally.sh
+```
+
+**DeepSeek (`deepseek-flash` / `deepseek-v4-pro`):**
+
+```powershell
+"YOUR_DEEPSEEK_TOKEN" | sbx secret set-custom --host api.deepseek.com --env DEEPSEEK_API_KEY --header Authorization --value-stdin
+.\run.ps1 -Provider deepseek -Model deepseek-flash
+```
+
+```bash
+# .env contains DEEPSEEK_API_KEY=...
+PROVIDER=deepseek scripts/launch-locally.sh
+# or another model:
+PROVIDER=deepseek MODEL=deepseek-v4-pro scripts/launch-locally.sh
+```
+
+**Other built-in providers** (e.g. OpenAI — set `MODEL` when the provider has no preset):
+
+```bash
+PROVIDER=openai MODEL=<model-id> scripts/launch-locally.sh
+```
+
+`scripts/launch-locally.sh` presets `MODEL`, `API_KEY_ENV` and `SECRET_HOST`/`MODEL_PROVIDER_HOST` per provider; override any of them (see the table above). The key is read from `$ENV_FILE` or the environment (never sourced) and stored with `--value-stdin`. The provider host is allowed through the kit's `model_provider_host` argument (when the kit declares it) and an explicit `sbx policy allow network` rule.
+
+`run.ps1` accepts `-Provider`, `-Model`, `-ApiKeyEnv` (`-MetaApiKeyEnv` is a legacy alias) and `-ProviderHost` for providers outside the built-in presets. Without flags it auto-detects a matching custom secret (`meta`, `deepseek`, and other common provider hosts) when no `anthropic` service secret exists, skips the interactive `sbx create` Anthropic prompt (`--no-input`), and configures Pi's `~/.pi/agent/settings.json` and `~/.pi/agent/models.json`. It also passes the provider host as the kit's `model_provider_host` argument (when the kit declares it) and adds it to the sandbox network policy.
+
+Compatibility with existing setups: the env var names stay as before where they existed — `META_KEY_ENV` (alias of `API_KEY_ENV`), `MODEL_API_KEY`/`META_API_KEY` for Meta, and `run.ps1 -MetaApiKeyEnv`. Meta presets prefer `META_API_KEY` when present and fall back to `MODEL_API_KEY`. Native provider env vars (`META_API_KEY`, `DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, …) work without a `models.json` entry; custom env names are wired through `~/.pi/agent/models.json`.
 
 ## Local development
 
+Build and push the kit set (defaults to `ghcr.io/zubtsov/my-pi:latest`, `linux/amd64,linux/arm64`):
+
 ```bash
-sbx kit validate .
-docker buildx build . -f ./set.yaml -t ghcr.io/zubtsov/my-pi:latest --push
+scripts/build-image.sh
 ```
+
+Overrides: `REGISTRY` (default `ghcr.io/zubtsov`), `IMAGE` (`my-pi`), `TAG` (`latest`), `PLATFORMS` (`linux/amd64,linux/arm64`), `PUSH` (`1`; `0` loads a single platform locally with `--load`), `BUILDER` (auto-creates `sbx-kit` with the `docker-container` driver and OCI export support), `DESCRIPTOR` (`set.yaml`), `CONTEXT` (repo root), `EXTRA_ARGS`.
+
+The [publish workflow](.github/workflows/publish.yml) builds and pushes only from `main`: it rebuilds the pinned pi-web mixin to `ghcr.io/zubtsov/sbx-pi-web:latest`, then the kit set to `ghcr.io/zubtsov/my-pi:latest`.
 
 ## Adding more mixins
 
-Append additional v3 `kind: mixin` OCI references under `kits:` in [`set.yaml`](set.yaml) and bump `version`. Pushes to `main` and `v*` tags automatically publish updated artifacts to `ghcr.io/zubtsov/my-pi` via [`.github/workflows/publish.yml`](.github/workflows/publish.yml).
+Append additional v3 `kind: mixin` OCI references under `kits:` in [`set.yaml`](set.yaml) and bump `version`. Pushes to `main` automatically publish updated multi-arch artifacts to `ghcr.io/zubtsov/my-pi` via [`.github/workflows/publish.yml`](.github/workflows/publish.yml).
 
 ## License
 

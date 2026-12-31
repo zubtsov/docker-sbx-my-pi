@@ -3,7 +3,7 @@ schemaVersion: "3"
 kind: set
 displayName: my-pi
 description: Personal Docker Sandbox kit set for the Pi coding agent, composing docker.io/sbx/pi with pre-installed @agegr/pi-web and built-in in-sandbox chrome-devtools-mcp connecting directly to host vanilla Chrome CDP.
-version: "0.6.0"
+version: "0.7.0"
 args:
   host_browser_port:
     default: "9222"
@@ -20,6 +20,9 @@ args:
   js_wait_quiet:
     default: "0.8"
     description: Quiet DOM/resource window in seconds after page load before resolving early.
+  model_provider_host:
+    default: "api.meta.ai"
+    description: LLM provider API host allowed in the sandbox network policy (e.g. api.meta.ai, api.deepseek.com, api.openai.com).
 kits:
   - ref: docker.io/sbx/pi:latest
   - ref: ghcr.io/zubtsov/sbx-pi-web:latest
@@ -31,6 +34,7 @@ capabilities:
         allow:
           - host.docker.internal
           - "localhost:${{ kit.args.host_browser_port }}"
+          - "${{ kit.args.model_provider_host }}"
           - registry.npmjs.org
 
   - type: com.docker.sandbox/agent-context@2

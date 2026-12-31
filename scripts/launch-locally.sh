@@ -1,0 +1,429 @@
+#!/usr/bin/env bash
+# Launch the my-pi sandbox locally on macOS or Linux.
+#
+# Environment overrides:
+#   WORKSPACE         Project directory to mount       (default: current directory)
+#   SANDBOX           Sandbox name                     (default: my-pi)
+#   KIT               Sandbox kit reference/image      (default: ghcr.io/zubtsov/my-pi:latest)
+#   BROWSER_PORT      Host Chrome CDP port             (default: 9222)
+#   BROWSER_PROFILE   Chrome profile directory         (default: $WORKSPACE/.host-browser)
+#   CHROME_BIN        Chrome executable                (default: auto-detect)
+#   NO_CHROME         1 = do not start/check Chrome    (default: 0)
+#   ENV_FILE          File holding the API key         (default: $WORKSPACE/.env)
+#   PROVIDER          Pi provider (meta, deepseek, ...)(default: meta)
+#   MODEL             Pi default model                 (default: provider preset; required for unknown providers)
+#   API_KEY_ENV       Key/env var name for the secret  (default: provider preset; META_KEY_ENV also supported)
+#   SECRET_HOST       Secret target host               (default: provider preset)
+#   MODEL_PROVIDER_HOST Host for provider egress       (default: $SECRET_HOST)
+#   SECRET_HEADER     Secret header                    (default: Authorization)
+#   SKIP_SECRET       1 = do not update the sbx secret (default: 0)
+#   POLICY_PRESET     Global policy preset on first run (default: balanced)
+#   POLICY_ALLOW      Extra hosts to allow (space-sep) (default: $MODEL_PROVIDER_HOST)
+#   PI_WEB            1 = start and publish Pi Web     (default: 1)
+#   PI_WEB_PORT       Pi Web port inside the sandbox   (default: 30141)
+#   UI_PORT           Host port for Pi Web             (default: $PI_WEB_PORT)
+#   PI_WEB_LOG        Host log file for Pi Web         (default: $TMPDIR/my-pi-piweb-$SANDBOX.log)
+#   OPEN_UI           1 = open Pi Web in a browser     (default: 1)
+#   ATTACH            1 = attach to Pi TUI when done   (default: 0)
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=common.sh disable=SC1091
+. "$SCRIPT_DIR/common.sh"
+
+WORKSPACE="${WORKSPACE:-$PWD}"
+[ -d "$WORKSPACE" ] || die "workspace not found: $WORKSPACE"
+WORKSPACE="$(cd "$WORKSPACE" && pwd)"
+
+SANDBOX="${SANDBOX:-my-pi}"
+KIT="${KIT:-ghcr.io/zubtsov/my-pi:latest}"
+KIT_ALLOWED_SOURCES="${KIT_ALLOWED_SOURCES:-[\"docker.io/\",\"dhi.io/\",\"ghcr.io/zubtsov/\"]}"
+
+BROWSER_PORT="${BROWSER_PORT:-9222}"
+BROWSER_PROFILE="${BROWSER_PROFILE:-$WORKSPACE/.host-browser}"
+NO_CHROME="${NO_CHROME:-0}"
+
+ENV_FILE="${ENV_FILE:-$WORKSPACE/.env}"
+SECRET_HEADER="${SECRET_HEADER:-Authorization}"
+PROVIDER="${PROVIDER:-meta}"
+SKIP_SECRET="${SKIP_SECRET:-0}"
+
+provider_default_model() {
+  case "$1" in
+    meta) printf '%s' "muse-ember-1.1" ;;
+    deepseek) printf '%s' "deepseek-flash" ;;
+    *) printf '' ;;
+  esac
+}
+
+provider_default_host() {
+  case "$1" in
+    meta) printf '%s' "api.meta.ai" ;;
+    deepseek) printf '%s' "api.deepseek.com" ;;
+    anthropic) printf '%s' "api.anthropic.com" ;;
+    openai) printf '%s' "api.openai.com" ;;
+    google) printf '%s' "generativelanguage.googleapis.com" ;;
+    openrouter) printf '%s' "openrouter.ai" ;;
+    groq) printf '%s' "api.groq.com" ;;
+    xai) printf '%s' "api.x.ai" ;;
+    *) printf '' ;;
+  esac
+}
+
+provider_default_key_env() {
+  case "$1" in
+    meta) printf '%s' "MODEL_API_KEY" ;;
+    deepseek) printf '%s' "DEEPSEEK_API_KEY" ;;
+    anthropic) printf '%s' "ANTHROPIC_API_KEY" ;;
+    openai) printf '%s' "OPENAI_API_KEY" ;;
+    google) printf '%s' "GEMINI_API_KEY" ;;
+    openrouter) printf '%s' "OPENROUTER_API_KEY" ;;
+    groq) printf '%s' "GROQ_API_KEY" ;;
+    xai) printf '%s' "XAI_API_KEY" ;;
+    *) printf '%s_API_KEY' "$(printf '%s' "$1" | tr '[:lower:]-' '[:upper:]_')" ;;
+  esac
+}
+
+provider_native_key_env() {
+  case "$1" in
+    meta) printf '%s' "META_API_KEY" ;;
+    deepseek) printf '%s' "DEEPSEEK_API_KEY" ;;
+    anthropic) printf '%s' "ANTHROPIC_API_KEY" ;;
+    openai) printf '%s' "OPENAI_API_KEY" ;;
+    google) printf '%s' "GEMINI_API_KEY" ;;
+    openrouter) printf '%s' "OPENROUTER_API_KEY" ;;
+    groq) printf '%s' "GROQ_API_KEY" ;;
+    xai) printf '%s' "XAI_API_KEY" ;;
+    *) printf '' ;;
+  esac
+}
+
+NATIVE_KEY_ENV="$(provider_native_key_env "$PROVIDER")"
+MODEL="${MODEL:-$(provider_default_model "$PROVIDER")}"
+[ -n "$MODEL" ] || die "MODEL is required for provider '$PROVIDER' (set MODEL=...)"
+if [ -z "${API_KEY_ENV:-}" ]; then
+  if [ -n "${META_KEY_ENV:-}" ]; then
+    API_KEY_ENV="$META_KEY_ENV"
+  elif [ "$PROVIDER" = "meta" ] && { [ -n "${META_API_KEY:-}" ] || read_env_value META_API_KEY "$ENV_FILE" >/dev/null 2>&1; }; then
+    API_KEY_ENV="META_API_KEY"
+  else
+    API_KEY_ENV="$(provider_default_key_env "$PROVIDER")"
+  fi
+fi
+SECRET_HOST="${SECRET_HOST:-$(provider_default_host "$PROVIDER")}"
+[ -n "$SECRET_HOST" ] || die "SECRET_HOST is required for provider '$PROVIDER' (set SECRET_HOST=api.example.com)"
+MODEL_PROVIDER_HOST="${MODEL_PROVIDER_HOST:-$SECRET_HOST}"
+
+case "$API_KEY_ENV" in
+  ''|*[!A-Za-z0-9_]*) die "invalid API_KEY_ENV: $API_KEY_ENV" ;;
+esac
+
+POLICY_PRESET="${POLICY_PRESET:-balanced}"
+POLICY_ALLOW="${POLICY_ALLOW:-$MODEL_PROVIDER_HOST}"
+
+PI_WEB="${PI_WEB:-1}"
+PI_WEB_PORT="${PI_WEB_PORT:-30141}"
+UI_PORT="${UI_PORT:-$PI_WEB_PORT}"
+PI_WEB_LOG="${PI_WEB_LOG:-${TMPDIR:-/tmp}/my-pi-piweb-$SANDBOX.log}"
+PI_WEB_ALLOWED_HOSTS="${PI_WEB_ALLOWED_HOSTS:-127.0.0.1,localhost}"
+OPEN_UI="${OPEN_UI:-1}"
+ATTACH="${ATTACH:-0}"
+
+ensure_sbx() {
+  if command -v sbx >/dev/null 2>&1; then
+    return
+  fi
+  require_cmd brew
+  log "Installing Docker Sandboxes CLI via Homebrew"
+  brew trust docker/tap
+  brew install docker/tap/sbx
+}
+
+ensure_login() {
+  if sbx ls >/dev/null 2>&1; then
+    return
+  fi
+  log "Signing in to Docker Sandboxes"
+  sbx login
+}
+
+ensure_kit_sources() {
+  local current prefix missing=0
+  current="$(sbx settings get kit.allowedSources 2>/dev/null || true)"
+  for prefix in docker.io/ ghcr.io/zubtsov/; do
+    case "$current" in
+      *"\"$prefix\""*) ;;
+      *) missing=1 ;;
+    esac
+  done
+  if [ "$missing" = "0" ]; then
+    return
+  fi
+  log "Allowing kit sources: $KIT_ALLOWED_SOURCES"
+  sbx settings set kit.allowedSources "$KIT_ALLOWED_SOURCES" >/dev/null
+}
+
+find_chrome() {
+  local candidate
+  if [ -n "${CHROME_BIN:-}" ]; then
+    printf '%s' "$CHROME_BIN"
+    return 0
+  fi
+  for candidate in \
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    google-chrome google-chrome-stable chromium chromium-browser; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_chrome() {
+  if cdp_up "$BROWSER_PORT"; then
+    log "Using existing host Chrome CDP on 127.0.0.1:$BROWSER_PORT"
+    return
+  fi
+  if [ "$NO_CHROME" = "1" ]; then
+    warn "NO_CHROME=1 and no Chrome CDP on port $BROWSER_PORT"
+    return
+  fi
+  local chrome
+  chrome="$(find_chrome)" || die "Google Chrome not found; install it or set CHROME_BIN"
+  mkdir -p "$BROWSER_PROFILE"
+  log "Starting host Chrome (profile $BROWSER_PROFILE, CDP 127.0.0.1:$BROWSER_PORT)"
+  nohup "$chrome" \
+    --user-data-dir="$BROWSER_PROFILE" \
+    --remote-debugging-port="$BROWSER_PORT" \
+    --remote-debugging-address=127.0.0.1 \
+    --no-first-run --no-default-browser-check \
+    --disable-search-engine-choice-screen --disable-background-mode \
+    "about:blank" </dev/null >/dev/null 2>&1 &
+  local _
+  for _ in $(seq 1 20); do
+    if cdp_up "$BROWSER_PORT"; then
+      log "Chrome CDP ready on 127.0.0.1:$BROWSER_PORT"
+      return
+    fi
+    sleep 0.5
+  done
+  die "Chrome CDP did not become ready on port $BROWSER_PORT"
+}
+
+ensure_secret() {
+  if [ "$SKIP_SECRET" = "1" ]; then
+    log "Skipping sbx secret update (SKIP_SECRET=1)"
+    return
+  fi
+  local key=""
+  if [ -n "${!API_KEY_ENV:-}" ]; then
+    key="${!API_KEY_ENV}"
+  elif key="$(read_env_value "$API_KEY_ENV" "$ENV_FILE" 2>/dev/null)"; then
+    :
+  else
+    key=""
+  fi
+
+  if [ -n "$key" ]; then
+    if [ -f "$ENV_FILE" ]; then
+      local mode
+      mode="$(stat -f '%Lp' "$ENV_FILE" 2>/dev/null || stat -c '%a' "$ENV_FILE" 2>/dev/null || true)"
+      case "$mode" in
+        ''|*00) ;;
+        *) warn "$ENV_FILE has mode $mode; consider: chmod 600 \"$ENV_FILE\"" ;;
+      esac
+    fi
+    printf '%s' "$key" | sbx secret set-custom \
+      --host "$SECRET_HOST" --env "$API_KEY_ENV" --header "$SECRET_HEADER" --value-stdin >/dev/null
+    unset key
+    log "Stored $API_KEY_ENV as an sbx custom secret for $SECRET_HOST"
+    return
+  fi
+
+  local secrets
+  secrets="$(sbx secret ls 2>/dev/null || true)"
+  if [[ "$secrets" == *"$API_KEY_ENV"* && "$secrets" == *"$SECRET_HOST"* ]]; then
+    log "Using existing sbx secret $API_KEY_ENV for $SECRET_HOST"
+    return
+  fi
+  die "no $API_KEY_ENV found in $ENV_FILE or the environment; set it or pass SKIP_SECRET=1"
+}
+
+sandbox_exists() {
+  sbx inspect "$SANDBOX" >/dev/null 2>&1
+}
+
+sandbox_running() {
+  local info
+  info="$(sbx inspect "$SANDBOX" 2>/dev/null || true)"
+  [[ "$info" =~ State:[[:space:]]+running ]]
+}
+
+kit_declares_arg() {
+  local name="$1" info
+  info="$(sbx kit inspect "$KIT" --format json 2>/dev/null || true)"
+  [[ "$info" == *"\"$name\""* ]]
+}
+
+ensure_sandbox() {
+  if sandbox_exists; then
+    log "Using existing sandbox '$SANDBOX'"
+    if ! sandbox_running; then
+      log "Starting sandbox '$SANDBOX'"
+      sbx run --name "$SANDBOX" --detach >/dev/null
+    fi
+    return
+  fi
+  local kit_args=(--kit-arg "host_browser_port=$BROWSER_PORT")
+  if kit_declares_arg model_provider_host; then
+    kit_args+=(--kit-arg "model_provider_host=$MODEL_PROVIDER_HOST")
+  fi
+  log "Creating sandbox '$SANDBOX' from $KIT (workspace $WORKSPACE)"
+  sbx create --name "$SANDBOX" --no-input --no-progress \
+    "${kit_args[@]}" \
+    "$KIT" "$WORKSPACE"
+}
+
+ensure_policy() {
+  local policies
+  policies="$(sbx policy ls 2>/dev/null || true)"
+  if ! grep -q '^local-policy' <<< "$policies"; then
+    log "Initializing global network policy ($POLICY_PRESET)"
+    sbx policy init "$POLICY_PRESET"
+  fi
+  local target check
+  for target in $POLICY_ALLOW; do
+    check="$(sbx policy check network --sandbox "$SANDBOX" "$target" 2>&1 || true)"
+    if [[ "$check" == *"Allowed:"* ]]; then
+      continue
+    fi
+    log "Allowing network egress: $target"
+    sbx policy allow network --sandbox "$SANDBOX" "$target"
+  done
+}
+
+configure_pi() {
+  log "Configuring Pi default provider $PROVIDER/$MODEL in sandbox '$SANDBOX'"
+  sbx exec --no-progress \
+    -e "PI_CONFIG_PROVIDER=$PROVIDER" \
+    -e "PI_CONFIG_MODEL=$MODEL" \
+    -e "PI_CONFIG_NATIVE_KEY_ENV=$NATIVE_KEY_ENV" \
+    -e "PI_CONFIG_KEY_ENV=$API_KEY_ENV" \
+    "$SANDBOX" bash -lc 'node' <<'JS'
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+
+const dir = path.join(os.homedir(), ".pi", "agent");
+fs.mkdirSync(dir, { recursive: true });
+const readJson = (file) => {
+  try {
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    return value && typeof value === "object" ? value : {};
+  } catch {
+    return {};
+  }
+};
+
+const provider = process.env.PI_CONFIG_PROVIDER || "";
+const model = process.env.PI_CONFIG_MODEL || "";
+const keyEnv = process.env.PI_CONFIG_KEY_ENV || "";
+const nativeKeyEnv = process.env.PI_CONFIG_NATIVE_KEY_ENV || "";
+
+if (provider && model) {
+  const settingsPath = path.join(dir, "settings.json");
+  const settings = readJson(settingsPath);
+  if (!settings["$schema"]) settings["$schema"] = "https://pi.dev/schemas/settings.schema.json";
+  settings.defaultProvider = provider;
+  settings.defaultModel = model;
+  fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n", "utf8");
+}
+
+if (provider && keyEnv && keyEnv !== nativeKeyEnv) {
+  const modelsPath = path.join(dir, "models.json");
+  const models = readJson(modelsPath);
+  if (!models["$schema"]) models["$schema"] = "https://pi.dev/schemas/models.schema.json";
+  const providers = models.providers && typeof models.providers === "object" ? models.providers : {};
+  const current = providers[provider] && typeof providers[provider] === "object" ? providers[provider] : {};
+  current.apiKey = "$" + keyEnv;
+  providers[provider] = current;
+  models.providers = providers;
+  fs.writeFileSync(modelsPath, JSON.stringify(models, null, 2) + "\n", "utf8");
+}
+
+console.log("configured");
+JS
+}
+
+pi_web_url() {
+  printf 'http://127.0.0.1:%s/?cwd=%s' "$UI_PORT" "$(urlencode "$WORKSPACE")"
+}
+
+ensure_pi_web() {
+  if [ "$PI_WEB" != "1" ]; then
+    log "Skipping Pi Web (PI_WEB=0)"
+    return
+  fi
+  local url="http://127.0.0.1:$UI_PORT/"
+  if http_up "$url"; then
+    log "Pi Web already reachable at $url"
+    return
+  fi
+  log "Starting Pi Web in sandbox '$SANDBOX' ($UI_PORT -> $PI_WEB_PORT)"
+  sbx exec --no-progress "$SANDBOX" pi-web stop --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
+  mkdir -p "$(dirname "$PI_WEB_LOG")"
+  nohup sbx exec --no-progress "$SANDBOX" env \
+    PI_WEB_HOSTNAME=0.0.0.0 PORT="$PI_WEB_PORT" \
+    PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
+    PI_WEB_ALLOWED_HOSTS="$PI_WEB_ALLOWED_HOSTS" \
+    pi-web --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
+    </dev/null >"$PI_WEB_LOG" 2>&1 &
+  sbx port publish "$SANDBOX" "${UI_PORT}:${PI_WEB_PORT}/tcp4" >/dev/null
+  local _
+  for _ in $(seq 1 60); do
+    if http_up "$url"; then
+      log "Pi Web ready at $url"
+      return
+    fi
+    sleep 0.5
+  done
+  die "Pi Web did not become reachable at $url (see $PI_WEB_LOG)"
+}
+
+open_ui() {
+  local url
+  url="$(pi_web_url)"
+  if [ "$OPEN_UI" = "1" ]; then
+    case "$(uname -s)" in
+      Darwin) open "$url" ;;
+      Linux) xdg-open "$url" >/dev/null 2>&1 || true ;;
+      *) log "Open Pi Web: $url" ;;
+    esac
+  else
+    log "Pi Web: $url"
+  fi
+}
+
+main() {
+  ensure_sbx
+  ensure_login
+  ensure_kit_sources
+  ensure_chrome
+  ensure_secret
+  ensure_sandbox
+  ensure_policy
+  configure_pi
+  ensure_pi_web
+  if [ "$PI_WEB" = "1" ]; then
+    open_ui
+  fi
+  if [ "$ATTACH" = "1" ]; then
+    log "Attaching to sandbox '$SANDBOX'"
+    sbx run --name "$SANDBOX"
+  else
+    log "Sandbox '$SANDBOX' is running. Attach with: sbx run --name $SANDBOX"
+  fi
+}
+
+main "$@"
