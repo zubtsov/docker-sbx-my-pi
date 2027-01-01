@@ -35,7 +35,7 @@
 #   SPEECH_VOLUME     Speech model volume              (default: my-pi-speech-data)
 #   VOICE_VOLUME      Gateway state volume             (default: my-pi-voice-data)
 #   NO_GPU            1 = run local-speech-server on CPU even on a GPU host (default: 0)
-#   VOICE_PLATFORM    Docker --platform for the voice containers (default: linux/amd64 on non-amd64 hosts)
+#   VOICE_PLATFORM    Docker --platform for the voice containers (default: the host arch; :whisper-cuda is linux/amd64)
 #   OPEN_UI           1 = open Pi Web in a browser     (default: 1)
 #   ATTACH            1 = attach to Pi TUI when done   (default: 0)
 set -euo pipefail
