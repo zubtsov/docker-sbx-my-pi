@@ -545,8 +545,10 @@ export class ClickPacer {
       this.selectedPageId = pid;
     } else if (name === "close_page" && pid != null) {
       const origin = this.pageOrigins.get(pid);
-      if (origin) this.lastActionAt.delete(origin);
       this.pageOrigins.delete(pid);
+      if (origin && ![...this.pageOrigins.values()].includes(origin)) {
+        this.lastActionAt.delete(origin);
+      }
       this.lastActionAt.delete(`page:${pid}`);
       if (this.selectedPageId === pid) this.selectedPageId = null;
     }

@@ -68,10 +68,14 @@ test("ClickPacer rate-limits clicks/navigation and clears closed page state", ()
 
   pacer.selectedPageId = 2;
   pacer.pageOrigins.set(2, "https://example.test");
+  pacer.pageOrigins.set(3, "https://example.test");
   pacer.lastActionAt.set("https://example.test", 123);
   pacer.beforeCall("close_page", { pageId: 2 });
   assert.equal(pacer.selectedPageId, null);
   assert.equal(pacer.pageOrigins.has(2), false);
+  assert.equal(pacer.lastActionAt.has("https://example.test"), true);
+  pacer.beforeCall("close_page", { pageId: 3 });
+  assert.equal(pacer.pageOrigins.has(3), false);
   assert.equal(pacer.lastActionAt.has("https://example.test"), false);
 });
 
