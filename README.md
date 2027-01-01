@@ -219,6 +219,8 @@ Pass `--build` to build and use the local repository kit (`set.yaml`) instead of
 scripts/launch-locally.sh --build --recreate
 ```
 
+Both `scripts/launch-locally.sh` and `run.ps1` re-sync `~/.pi/agent/SYSTEM.md` and the `agent-context@2` guidance in `~/.pi/agent/AGENTS.md` from `set.yaml` into an existing sandbox on each run, so prompt updates appear on the next launch without recreating the sandbox.
+
 Everything is defaulted and overridable via environment variables:
 
 | Variable | Default | Purpose |

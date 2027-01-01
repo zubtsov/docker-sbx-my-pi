@@ -695,6 +695,51 @@ function Get-SandboxPromptConfig(
             $guidance = $body
         }
     }
+    if (-not $guidance) {
+        $inContext = $false
+        $contentIndent = -1
+        $captured = New-Object System.Collections.Generic.List[string]
+        foreach ($line in ($setYaml -split "\n")) {
+            if (-not $inContext) {
+                if ($line -match '^\s*-\s+type:\s*com\.docker\.sandbox/agent-context@2\s*$') {
+                    $inContext = $true
+                }
+                continue
+            }
+            if ($contentIndent -lt 0) {
+                if ($line -match '^(\s*)content:\s*\|\s*$') {
+                    $contentIndent = $Matches[1].Length + 1
+                    continue
+                }
+                if ($line -match '^\s*-\s+type:') { break }
+                continue
+            }
+            if ($line.Trim() -eq "") {
+                $captured.Add("")
+                continue
+            }
+            $indentLen = $line.Length - $line.TrimStart().Length
+            if ($indentLen -lt $contentIndent) { break }
+            $captured.Add($line)
+        }
+        $nonEmpty = @($captured | Where-Object { $_.Trim() -ne "" })
+        if ($nonEmpty.Count -gt 0) {
+            $minIndent = ($nonEmpty | ForEach-Object { $_.Length - $_.TrimStart().Length } | Measure-Object -Minimum).Minimum
+            $bodyLines = foreach ($line in $captured) {
+                if ($line.Trim() -eq "") { "" }
+                else { $line.Substring([Math]::Min($minIndent, $line.Length)) }
+            }
+            $body = ($bodyLines -join "`n").Trim()
+            $body = [regex]::Replace($body, '(?m)^[ \t]*<!--\s*my-pi:guidance (?:start|end)\s*-->[ \t]*\r?\n?', '')
+            $body = $body.Trim()
+            if ($body) {
+                if ($SandboxName) {
+                    $body = [regex]::Replace($body, '\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b', [System.Text.RegularExpressions.MatchEvaluator]{ param($x) $SandboxName })
+                }
+                $guidance = $body
+            }
+        }
+    }
 
     return [pscustomobject]@{
         SystemMd = $systemMd

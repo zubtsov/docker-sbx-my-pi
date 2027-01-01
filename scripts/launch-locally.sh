@@ -344,6 +344,146 @@ ensure_policy() {
   done
 }
 
+extract_set_yaml_heredoc() {
+  local marker="$1" file="$REPO_DIR/set.yaml"
+  [ -f "$file" ] || return 1
+  awk -v marker="$marker" '
+    { sub(/\r$/, "") }
+    index($0, "cat <<") > 0 && index($0, marker) > 0 && index($0, ">") > 0 { capture=1; n=0; next }
+    capture {
+      if ($0 ~ ("^[ \\t]*" marker "[ \\t]*$")) {
+        match($0, /^[ \\t]*/);
+        indent = RLENGTH;
+        prefix = substr($0, 1, indent);
+        for (i = 1; i <= n; i++) {
+          line = buf[i];
+          if (indent > 0 && substr(line, 1, indent) == prefix) line = substr(line, indent + 1);
+          print line;
+        }
+        found = 1;
+        exit 0;
+      }
+      buf[++n] = $0;
+    }
+    END { if (!found) exit 1 }
+  ' "$file"
+}
+
+extract_set_yaml_guidance() {
+  local file="$REPO_DIR/set.yaml"
+  [ -f "$file" ] || return 1
+  awk '
+    { sub(/\r$/, "") }
+    /^[ \t]*-[ \t]+type:[ \t]+com\.docker\.sandbox\/agent-context@2[ \t]*$/ { in_ctx=1; next }
+    in_ctx && /^[ \t]*content:[ \t]*\|[ \t]*$/ {
+      match($0, /^[ \t]*/)
+      content_indent = RLENGTH
+      capture = 1
+      next
+    }
+    capture {
+      if ($0 ~ /^[ \t]*$/) { buf[++n]=$0; next }
+      match($0, /^[ \t]*/)
+      if (RLENGTH <= content_indent) exit
+      buf[++n]=$0; next
+    }
+    END {
+      if (n == 0) exit 1
+      indent = -1
+      for (i = 1; i <= n; i++) {
+        if (buf[i] ~ /^[ \t]*$/) continue
+        match(buf[i], /^[ \t]*/)
+        if (indent < 0 || RLENGTH < indent) indent = RLENGTH
+      }
+      if (indent < 0) indent = 0
+      for (i = 1; i <= n; i++) {
+        line = buf[i]
+        if (line ~ /^[ \t]*$/) { print ""; continue }
+        line = substr(line, indent + 1)
+        if (line ~ /^[ \t]*<!--[ \t]*my-pi:guidance (start|end)[ \t]*-->[ \t]*$/) continue
+        print line
+      }
+    }
+  ' "$file"
+}
+
+sync_sandbox_prompt() {
+  local system_md="" guidance="" payload node_body synced
+  system_md="$(extract_set_yaml_heredoc SYSTEM_MD_EOF 2>/dev/null || true)"
+  guidance="$(extract_set_yaml_guidance 2>/dev/null || true)"
+  if [ -z "$system_md" ] && [ -z "$guidance" ]; then
+    warn "Could not find Pi prompt templates in $REPO_DIR/set.yaml; skipping prompt sync"
+    return
+  fi
+  payload="$(printf '{"systemMd":"%s","guidance":"%s","sandbox":"%s"}' \
+    "$(printf '%s' "$system_md" | base64 | tr -d '\r\n')" \
+    "$(printf '%s' "$guidance" | base64 | tr -d '\r\n')" \
+    "$(printf '%s' "$SANDBOX" | base64 | tr -d '\r\n')")"
+  node_body="$(cat <<'NODE'
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const decodeText = (value) => Buffer.from(String(value || ""), "base64").toString("utf8");
+const systemMd = decodeText(cfg.systemMd).trim();
+const guidanceRaw = decodeText(cfg.guidance).trim();
+const sandboxName = decodeText(cfg.sandbox).trim();
+const guidance = guidanceRaw.replace(/\$\{SANDBOX_NAME\}|\$SANDBOX_NAME\b/g, sandboxName || "my-pi");
+const agentDir = path.join(os.homedir(), ".pi", "agent");
+fs.mkdirSync(agentDir, { recursive: true });
+const changes = [];
+
+if (systemMd) {
+  const target = path.join(agentDir, "SYSTEM.md");
+  const desired = systemMd.endsWith("\n") ? systemMd : systemMd + "\n";
+  let cur = null;
+  try { cur = fs.readFileSync(target, "utf8"); } catch {}
+  if (cur !== desired) {
+    fs.writeFileSync(target, desired, "utf8");
+    changes.push("SYSTEM.md");
+  }
+}
+
+if (guidance) {
+  const agentsPath = path.join(agentDir, "AGENTS.md");
+  if (fs.existsSync(agentsPath)) {
+    const cur = fs.readFileSync(agentsPath, "utf8");
+    const sbxRe = /<!--\s*sbx:guidance start\s*-->[\s\S]*?<!--\s*sbx:guidance end\s*-->/i;
+    const myPiRe = /^([ \t]*)<!--\s*my-pi:guidance start\s*-->[ \t]*\r?\n([\s\S]*?)\r?\n\1<!--\s*my-pi:guidance end\s*-->[ \t]*$/im;
+    const sectionRe = /^## Sandbox Environment[ \t]*\r?\n[\s\S]*?(?=(?:\r?\n){2,}#{1,2}[ \t]+\S|\r?\n#{1,2}[ \t]+\S|\s*(?![\s\S]))/m;
+    let next = null;
+    if (sbxRe.test(cur)) {
+      const withoutSbx = cur.replace(sbxRe, "");
+      next = sectionRe.test(withoutSbx)
+        ? withoutSbx.replace(sectionRe, () => guidance)
+        : cur.replace(sbxRe, () => guidance);
+    } else if (myPiRe.test(cur)) {
+      next = cur.replace(myPiRe, () => guidance);
+    } else if (sectionRe.test(cur)) {
+      next = cur.replace(sectionRe, () => guidance);
+    }
+    if (next !== null) {
+      const finalText = next.replace(/\n{3,}/g, "\n\n").trim() + "\n";
+      if (finalText !== cur) {
+        fs.writeFileSync(agentsPath, finalText, "utf8");
+        changes.push("AGENTS.md");
+      }
+    }
+  }
+}
+
+process.stdout.write(changes.join(",") + "\n");
+NODE
+)"
+  if synced="$({ printf 'const cfg = %s;\n' "$payload"; printf '%s\n' "$node_body"; } | sbx exec -i --no-progress "$SANDBOX" bash -lc node 2>/dev/null)"; then
+    synced="$(printf '%s' "$synced" | tr -d '\r\n')"
+    if [ -n "$synced" ]; then
+      log "Synced Pi prompt files in sandbox '$SANDBOX': $synced"
+    fi
+  else
+    warn "Could not sync Pi prompt files into sandbox '$SANDBOX'"
+  fi
+}
+
 configure_pi() {
   log "Configuring Pi default provider $PROVIDER/$MODEL in sandbox '$SANDBOX'"
   sbx exec --no-progress \
@@ -495,6 +635,7 @@ main() {
   ensure_chrome
   ensure_secret
   ensure_sandbox
+  sync_sandbox_prompt
   ensure_policy
   configure_pi
   ensure_pi_web
