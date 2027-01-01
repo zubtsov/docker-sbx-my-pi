@@ -33,6 +33,7 @@ const DEFAULT_MAX_MB = 32;
 const DEFAULT_MAX_COUNT = 8;
 const DEFAULT_MAX_TOTAL_MB = 64;
 const MAX_CACHE_ENTRIES = 16;
+const MAX_CACHE_TOTAL_BYTES = 96 * 1024 * 1024;
 const PDF_HEADER = Buffer.from("%PDF-", "ascii");
 const NATIVE_PDF_MARKER_RE = /\[native-pdf:\s*([^\]]+)\]/g;
 const TRUSTED_READ_MARKER_RE =
@@ -44,6 +45,7 @@ const SYSTEM_NOTE =
 
 // Bounded LRU cache keyed by absolute path -> { mtimeMs, size, base64, filename }.
 const pdfCache = new Map();
+let pdfCacheTotalBytes = 0;
 
 export function getMaxPdfBytes() {
   const raw = Number(process.env.PI_NATIVE_PDF_MAX_MB ?? DEFAULT_MAX_MB);
@@ -111,9 +113,13 @@ export function getCwdStageBucket(cwd) {
     .slice(0, 16);
 }
 
+function isOutsideRelative(rel) {
+  return !rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+}
+
 function isPathInsideDir(baseDir, targetPath) {
   const rel = path.relative(path.resolve(baseDir), path.resolve(targetPath));
-  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return !isOutsideRelative(rel);
 }
 
 export function resolveCandidatePath(rawPath, cwd) {
@@ -131,7 +137,7 @@ export function resolveStagedPdfPath(rawPath, cwd, stageRoot = getPdfStageRoot()
   if (!absPath || !absPath.toLowerCase().endsWith(".pdf")) return null;
   const baseCwd = path.resolve(cwd || process.cwd());
   const rel = path.relative(baseCwd, absPath);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  if (isOutsideRelative(rel)) return null;
   const bucketDir = path.join(stageRoot, getCwdStageBucket(baseCwd));
   const stagedAbs = path.resolve(bucketDir, rel);
   if (!isPathInsideDir(bucketDir, stagedAbs)) return null;
@@ -184,24 +190,83 @@ function loadPdfFromExactPath(absPath, maxBytes, enforceParentDir = null) {
     mtimeMs: stat.mtimeMs,
     base64: buf.toString("base64"),
   };
+  const previous = pdfCache.get(resolvedPath);
+  if (previous) pdfCacheTotalBytes -= previous.base64.length;
   pdfCache.set(resolvedPath, entry);
-  while (pdfCache.size > MAX_CACHE_ENTRIES) {
-    const oldest = pdfCache.keys().next().value;
-    pdfCache.delete(oldest);
+  pdfCacheTotalBytes += entry.base64.length;
+  while (pdfCache.size > MAX_CACHE_ENTRIES || pdfCacheTotalBytes > MAX_CACHE_TOTAL_BYTES) {
+    const oldestKey = pdfCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = pdfCache.get(oldestKey);
+    pdfCache.delete(oldestKey);
+    if (oldest) pdfCacheTotalBytes -= oldest.base64.length;
   }
   return entry;
 }
 
-export function loadPdfFile(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
-  const absPath = resolveCandidatePath(rawPath, cwd);
-  const direct = loadPdfFromExactPath(absPath, maxBytes);
-  if (direct) return direct;
+function statLoadablePdfPath(absPath, maxBytes, enforceParentDir = null) {
+  if (!absPath || !absPath.toLowerCase().endsWith(".pdf")) return null;
+  let stat;
+  try {
+    stat = fs.statSync(absPath);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile() || stat.size <= 0 || stat.size > maxBytes) return null;
+  let resolvedPath = absPath;
+  if (enforceParentDir) {
+    try {
+      const realBase = fs.realpathSync(enforceParentDir);
+      const realTarget = fs.realpathSync(absPath);
+      if (!isPathInsideDir(realBase, realTarget)) return null;
+      resolvedPath = realTarget;
+    } catch {
+      return null;
+    }
+  }
+  let fd = null;
+  try {
+    fd = fs.openSync(resolvedPath, "r");
+    const header = Buffer.alloc(PDF_HEADER.length);
+    const read = fs.readSync(fd, header, 0, PDF_HEADER.length, 0);
+    if (read !== PDF_HEADER.length || !header.equals(PDF_HEADER)) return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch { /* best effort */ }
+    }
+  }
+  return { absPath: resolvedPath, size: stat.size };
+}
 
+function preparePdfCandidate(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
+  const absPath = resolveCandidatePath(rawPath, cwd);
+  const direct = statLoadablePdfPath(absPath, maxBytes);
+  if (direct) return direct;
   const stageRoot = getPdfStageRoot();
   const stagedPath = resolveStagedPdfPath(rawPath, cwd, stageRoot);
   if (!stagedPath) return null;
   const bucketDir = path.join(stageRoot, getCwdStageBucket(cwd || process.cwd()));
-  return loadPdfFromExactPath(stagedPath, maxBytes, bucketDir);
+  return statLoadablePdfPath(stagedPath, maxBytes, bucketDir);
+}
+
+export function loadPdfFile(rawPath, cwd, maxBytes = getMaxPdfBytes()) {
+  const candidate = preparePdfCandidate(rawPath, cwd, maxBytes);
+  if (!candidate) return null;
+  return loadPdfFromExactPath(candidate.absPath, maxBytes);
+}
+
+function loadPdfForAttachment(rawPath, cwd, tracker) {
+  const maxBytes = getMaxPdfBytes();
+  const candidate = preparePdfCandidate(rawPath, cwd, maxBytes);
+  if (!candidate) return null;
+  if (tracker && !tracker.reserve(candidate)) return null;
+  const pdf = loadPdfFromExactPath(candidate.absPath, maxBytes);
+  if (!pdf && tracker) tracker.release(candidate.absPath);
+  return pdf;
 }
 
 function makeProviderPdfBlock(api, pdf) {
@@ -296,54 +361,145 @@ function collectResponseStrings(value, out = []) {
   return out;
 }
 
-function collectPdfsFromText(text, cwd, { mentions = true, markers = false } = {}) {
-  const candidates = [];
-  if (mentions) candidates.push(...extractPdfMentions(text));
-  if (markers) candidates.push(...extractMarkerPaths(text));
+function collectPdfsFromText(
+  text,
+  cwd,
+  { mentions = true, markers = false, tracker = null } = {}
+) {
+  const rawCandidates = [];
+  if (mentions) rawCandidates.push(...extractPdfMentions(text));
+  if (markers) rawCandidates.push(...extractMarkerPaths(text));
   const pdfs = [];
   const seen = new Set();
-  for (const raw of candidates) {
-    const pdf = loadPdfFile(raw, cwd);
-    if (pdf && !seen.has(pdf.absPath)) {
-      seen.add(pdf.absPath);
+  const maxBytes = getMaxPdfBytes();
+  for (const raw of rawCandidates) {
+    const candidate = preparePdfCandidate(raw, cwd, maxBytes);
+    if (!candidate || seen.has(candidate.absPath)) continue;
+    seen.add(candidate.absPath);
+    if (tracker && !tracker.reserve(candidate)) continue;
+    const pdf = loadPdfFromExactPath(candidate.absPath, maxBytes);
+    if (pdf) {
       pdfs.push(pdf);
+    } else if (tracker) {
+      tracker.release(candidate.absPath);
     }
   }
   return pdfs;
 }
 
-function createAttachmentBudget() {
-  const maxCount = getMaxPdfCount();
-  const maxTotalBytes = getMaxTotalPdfBytes();
-  let count = 0;
-  let totalBytes = 0;
-  return {
-    tryConsume(pdf) {
-      if (!pdf) return false;
-      if (count >= maxCount) return false;
-      if (totalBytes + pdf.size > maxTotalBytes) return false;
-      count += 1;
-      totalBytes += pdf.size;
-      return true;
-    },
-  };
-}
-
 function hasPdfBlock(items, _api, pdf) {
   if (!Array.isArray(items)) return false;
+  const dataUrl = `data:application/pdf;base64,${pdf.base64}`;
   return items.some((b) => {
     if (!b || typeof b !== "object") return false;
-    if (b.type === "input_file" && b.filename === pdf.filename) return true;
-    if (b.type === "file" && b.file?.filename === pdf.filename) return true;
+    if (b.type === "input_file" && b.file_data === dataUrl) return true;
+    if (b.type === "file" && b.file?.file_data === dataUrl) return true;
     if (b.type === "document" && b.source?.media_type === "application/pdf" && b.source?.data === pdf.base64) return true;
     if (b.inlineData?.mimeType === "application/pdf" && b.inlineData?.data === pdf.base64) return true;
     return false;
   });
 }
 
+function base64DecodedLength(value) {
+  const text = String(value || "");
+  if (!text) return 0;
+  const padding = text.endsWith("==") ? 2 : text.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((text.length * 3) / 4) - padding);
+}
+
+function scanExistingPdfBlocks(value) {
+  const dataUrlPrefix = "data:application/pdf;base64,";
+  let count = 0;
+  let bytes = 0;
+  const visit = (node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item);
+      return;
+    }
+    if (!node || typeof node !== "object") return;
+    if (
+      (node.type === "input_file" || node.type === "file") &&
+      typeof (node.type === "file" ? node.file?.file_data : node.file_data) === "string"
+    ) {
+      const data = node.type === "file" ? node.file.file_data : node.file_data;
+      if (data.startsWith(dataUrlPrefix)) {
+        count += 1;
+        bytes += base64DecodedLength(data.slice(dataUrlPrefix.length));
+        return;
+      }
+    }
+    if (
+      node.type === "document" &&
+      node.source?.media_type === "application/pdf" &&
+      typeof node.source.data === "string"
+    ) {
+      count += 1;
+      bytes += base64DecodedLength(node.source.data);
+      return;
+    }
+    if (node.inlineData?.mimeType === "application/pdf" && typeof node.inlineData.data === "string") {
+      count += 1;
+      bytes += base64DecodedLength(node.inlineData.data);
+      return;
+    }
+    for (const child of Object.values(node)) visit(child);
+  };
+  visit(value);
+  return { count, bytes };
+}
+
+function createAttachmentTracker(payload = null) {
+  const maxCount = getMaxPdfCount();
+  const maxTotalBytes = getMaxTotalPdfBytes();
+  const existing = scanExistingPdfBlocks(payload);
+  const maxReservationCount = maxCount + existing.count;
+  const maxReservationBytes = maxTotalBytes + existing.bytes;
+  const seen = new Set();
+  const reservations = new Map();
+  let count = 0;
+  let totalBytes = 0;
+  let reservedBytes = 0;
+  return {
+    has(pdf) {
+      return Boolean(pdf) && seen.has(pdf.base64);
+    },
+    markExisting(pdf) {
+      if (pdf) seen.add(pdf.base64);
+    },
+    reserve(candidate) {
+      if (!candidate) return false;
+      if (reservations.has(candidate.absPath)) return true;
+      if (count + reservations.size >= maxReservationCount) return false;
+      if (totalBytes + reservedBytes + candidate.size > maxReservationBytes) return false;
+      reservations.set(candidate.absPath, candidate.size);
+      reservedBytes += candidate.size;
+      return true;
+    },
+    release(absPath) {
+      if (!reservations.has(absPath)) return;
+      reservedBytes -= reservations.get(absPath) || 0;
+      reservations.delete(absPath);
+    },
+    tryAttach(pdf, items, api) {
+      if (!pdf) return false;
+      this.release(pdf.absPath);
+      if (seen.has(pdf.base64)) return false;
+      if (hasPdfBlock(items, api, pdf)) {
+        seen.add(pdf.base64);
+        return false;
+      }
+      if (count >= maxCount || totalBytes + pdf.size > maxTotalBytes) return false;
+      count += 1;
+      totalBytes += pdf.size;
+      seen.add(pdf.base64);
+      return true;
+    },
+  };
+}
+
 export function attachPdfsToPayload(payload, api, cwd) {
   if (!payload || typeof payload !== "object") return undefined;
-  const budget = createAttachmentBudget();
+  const attachments = createAttachmentTracker(payload);
 
   // 1. OpenAI Responses API (Meta muse-ember-1.1 / muse-*, OpenAI Responses, Azure Responses)
   if (
@@ -374,7 +530,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
                   .map((c) => c.text)
                   .join("\n")
               : "";
-        const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false });
+        const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false, tracker: attachments });
         if (!pdfs.length) return item;
         const baseContent =
           typeof item.content === "string"
@@ -384,7 +540,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
               : [];
         let itemChanged = false;
         for (const pdf of pdfs) {
-          if (hasPdfBlock(baseContent, api, pdf) || !budget.tryConsume(pdf)) continue;
+          if (!attachments.tryAttach(pdf, baseContent, api)) continue;
           baseContent.push(makeProviderPdfBlock(api, pdf));
           itemChanged = true;
         }
@@ -406,7 +562,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
                   .join("\n")
               : "";
         const markedAbs = extractTrustedReadMarkerPath(text, expectedAbs, cwd);
-        const pdf = markedAbs ? loadPdfFile(markedAbs, cwd) : null;
+        const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
         if (!pdf) return item;
         const baseOutput =
           typeof item.output === "string"
@@ -414,7 +570,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
             : Array.isArray(item.output)
               ? [...item.output]
               : [];
-        if (hasPdfBlock(baseOutput, api, pdf) || !budget.tryConsume(pdf)) return item;
+        if (!attachments.tryAttach(pdf, baseOutput, api)) return item;
         baseOutput.push(makeProviderPdfBlock(api, pdf));
         changed = true;
         return { ...item, output: baseOutput };
@@ -442,8 +598,8 @@ export function attachPdfsToPayload(payload, api, cwd) {
     const nextMessages = payload.messages.map((msg) => {
       if (!msg || msg.role !== "user") return msg;
       if (typeof msg.content === "string") {
-        const pdfs = collectPdfsFromText(msg.content, cwd, { mentions: true, markers: false }).filter((p) =>
-          budget.tryConsume(p)
+        const pdfs = collectPdfsFromText(msg.content, cwd, { mentions: true, markers: false, tracker: attachments }).filter((p) =>
+          attachments.tryAttach(p, null, api)
         );
         if (!pdfs.length) return msg;
         changed = true;
@@ -459,7 +615,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
       const nextContent = msg.content.map((block) => {
         if (!block || typeof block !== "object") return block;
         if (block.type === "text" && typeof block.text === "string") {
-          for (const pdf of collectPdfsFromText(block.text, cwd, { mentions: true, markers: false })) {
+          for (const pdf of collectPdfsFromText(block.text, cwd, { mentions: true, markers: false, tracker: attachments })) {
             extraUserDocs.push(pdf);
           }
           return block;
@@ -477,7 +633,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
                     .join("\n")
                 : "";
           const markedAbs = extractTrustedReadMarkerPath(text, expectedAbs, cwd);
-          const pdf = markedAbs ? loadPdfFile(markedAbs, cwd) : null;
+          const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
           if (!pdf) return block;
           const base =
             typeof block.content === "string"
@@ -485,7 +641,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
               : Array.isArray(block.content)
                 ? [...block.content]
                 : [];
-          if (!hasPdfBlock(base, api, pdf) && budget.tryConsume(pdf)) {
+          if (attachments.tryAttach(pdf, base, api)) {
             base.push(makeProviderPdfBlock(api, pdf));
             msgChanged = true;
             return { ...block, content: base };
@@ -495,10 +651,8 @@ export function attachPdfsToPayload(payload, api, cwd) {
       });
 
       if (extraUserDocs.length) {
-        const seen = new Set();
         for (const pdf of extraUserDocs) {
-          if (seen.has(pdf.absPath) || hasPdfBlock(nextContent, api, pdf) || !budget.tryConsume(pdf)) continue;
-          seen.add(pdf.absPath);
+          if (!attachments.tryAttach(pdf, nextContent, api)) continue;
           nextContent.push(makeProviderPdfBlock(api, pdf));
           msgChanged = true;
         }
@@ -535,7 +689,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
       const seen = new Set();
       for (const part of turn.parts) {
         if (turn.role === "user" && typeof part?.text === "string") {
-          for (const pdf of collectPdfsFromText(part.text, cwd, { mentions: true, markers: false })) {
+          for (const pdf of collectPdfsFromText(part.text, cwd, { mentions: true, markers: false, tracker: attachments })) {
             if (!seen.has(pdf.absPath)) {
               seen.add(pdf.absPath);
               pdfs.push(pdf);
@@ -550,7 +704,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
             const markedAbs = resolveCandidatePath(m[1], cwd);
             if (!markedAbs) continue;
             if (expectedById ? !expectedById.has(markedAbs) : !readPdfPaths.has(markedAbs)) continue;
-            const pdf = loadPdfFile(markedAbs, cwd);
+            const pdf = loadPdfForAttachment(markedAbs, cwd, attachments);
             if (pdf && !seen.has(pdf.absPath)) {
               seen.add(pdf.absPath);
               pdfs.push(pdf);
@@ -558,7 +712,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
           }
         }
       }
-      const toAdd = pdfs.filter((pdf) => !hasPdfBlock(turn.parts, api, pdf) && budget.tryConsume(pdf));
+      const toAdd = pdfs.filter((pdf) => attachments.tryAttach(pdf, turn.parts, api));
       if (!toAdd.length) return turn;
       changed = true;
       return { ...turn, parts: [...turn.parts, ...toAdd.map((p) => makeProviderPdfBlock(api, p))] };
@@ -581,11 +735,40 @@ export function attachPdfsToPayload(payload, api, cwd) {
 
     let changed = false;
     const nextMessages = [];
+    const pendingToolPdfs = [];
+    const flushToolPdfs = () => {
+      if (!pendingToolPdfs.length) return;
+      nextMessages.push(...pendingToolPdfs);
+      pendingToolPdfs.length = 0;
+    };
     for (const msg of payload.messages) {
       if (!msg || typeof msg !== "object") {
+        flushToolPdfs();
         nextMessages.push(msg);
         continue;
       }
+      if (msg.role === "tool") {
+        nextMessages.push(msg);
+        if (typeof msg.content === "string") {
+          const expectedAbs = msg.tool_call_id ? readPdfCalls.get(msg.tool_call_id) : null;
+          if (expectedAbs) {
+            const markedAbs = extractTrustedReadMarkerPath(msg.content, expectedAbs, cwd);
+            const pdf = markedAbs ? loadPdfForAttachment(markedAbs, cwd, attachments) : null;
+            if (pdf && attachments.tryAttach(pdf, null, api)) {
+              changed = true;
+              pendingToolPdfs.push({
+                role: "user",
+                content: [
+                  { type: "text", text: `Attached PDF from read tool: ${pdf.filename}` },
+                  makeProviderPdfBlock(api, pdf),
+                ],
+              });
+            }
+          }
+        }
+        continue;
+      }
+      flushToolPdfs();
       if (msg.role === "user") {
         const text =
           typeof msg.content === "string"
@@ -596,7 +779,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
                   .map((c) => c.text)
                   .join("\n")
               : "";
-        const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false });
+        const pdfs = collectPdfsFromText(text, cwd, { mentions: true, markers: false, tracker: attachments });
         if (!pdfs.length) {
           nextMessages.push(msg);
           continue;
@@ -609,7 +792,7 @@ export function attachPdfsToPayload(payload, api, cwd) {
               : [];
         let msgChanged = false;
         for (const pdf of pdfs) {
-          if (hasPdfBlock(base, api, pdf) || !budget.tryConsume(pdf)) continue;
+          if (!attachments.tryAttach(pdf, base, api)) continue;
           base.push(makeProviderPdfBlock(api, pdf));
           msgChanged = true;
         }
@@ -622,24 +805,8 @@ export function attachPdfsToPayload(payload, api, cwd) {
         continue;
       }
       nextMessages.push(msg);
-      if (msg.role === "tool" && typeof msg.content === "string") {
-        const expectedAbs = msg.tool_call_id ? readPdfCalls.get(msg.tool_call_id) : null;
-        if (expectedAbs) {
-          const markedAbs = extractTrustedReadMarkerPath(msg.content, expectedAbs, cwd);
-          const pdf = markedAbs ? loadPdfFile(markedAbs, cwd) : null;
-          if (pdf && budget.tryConsume(pdf)) {
-            changed = true;
-            nextMessages.push({
-              role: "user",
-              content: [
-                { type: "text", text: `Attached PDF from read tool: ${pdf.filename}` },
-                makeProviderPdfBlock(api, pdf),
-              ],
-            });
-          }
-        }
-      }
     }
+    flushToolPdfs();
     return changed ? { ...payload, messages: nextMessages } : undefined;
   }
 

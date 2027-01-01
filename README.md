@@ -231,17 +231,20 @@ Everything is defaulted and overridable via environment variables:
 | `BROWSER_PORT` | `9222` | Host Chrome CDP port |
 | `BROWSER_PROFILE` | `$WORKSPACE/.host-browser` | Chrome profile directory |
 | `CHROME_BIN` | auto-detect | Chrome executable |
-| `NO_CHROME` | `0` | `1` skips starting/checking Chrome |
+| `NO_CHROME` | `0` | `1` skips starting Chrome when no CDP endpoint exists |
+| `ALLOW_FOREIGN_CDP` | `0` | Bash launcher: `1` allows attaching to an existing CDP endpoint from another profile (unsafe) |
 | `ENV_FILE` | `$WORKSPACE/.env` | File to read the API key from |
 | `PROVIDER` | `meta` | Pi provider (`meta`, `deepseek`, `openai`, `anthropic`, `google`, `openrouter`, `groq`, `xai`) |
 | `MODEL` | preset (`muse-ember-1.1`, `deepseek-flash`) | Pi model; required for providers without a preset |
 | `API_KEY_ENV` / `META_KEY_ENV` | per provider (`META_API_KEY` preferred, else `MODEL_API_KEY`; `DEEPSEEK_API_KEY`, …) | Env var read from `.env` and used as the sbx secret placeholder; `META_KEY_ENV` is also supported |
-| `SECRET_HOST` / `SECRET_HEADER` | per provider (`api.meta.ai`, `api.deepseek.com`, …) / `Authorization` | Custom secret target |
+| `SECRET_HOST` / `SECRET_HEADER` | per provider (`api.meta.ai`, `api.deepseek.com`, …) / provider-aware (`Authorization`, `x-api-key`, `x-goog-api-key`) | Custom secret target |
 | `MODEL_PROVIDER_HOST` | `$SECRET_HOST` | Host allowed in the sandbox network policy (kit arg and sbx policy) |
 | `SKIP_SECRET` | `0` | `1` reuses the existing sbx secret |
 | `POLICY_PRESET` | `balanced` | Global sbx policy on first run |
 | `POLICY_ALLOW` | `$MODEL_PROVIDER_HOST` | Extra egress hosts (space-separated, no wildcard) |
 | `PI_WEB` / `PI_WEB_PORT` / `UI_PORT` | `1` / `30141` / `30141` | Pi Web toggle and ports |
+| `PI_WEB_PDF_PROXY` | `1` | Set `0` to launch Pi Web directly without the PDF staging proxy |
+| `PI_WEB_ALLOWED_HOSTS` | `127.0.0.1,localhost` | Extra hostnames accepted by Pi Web |
 | `PI_WEB_LOG` | `$TMPDIR/my-pi-piweb-$SANDBOX.log` | Pi Web log file |
 | `OPEN_UI` | `1` | Open Pi Web after launch |
 | `ATTACH` | `0` | `1` attaches to the Pi TUI (`sbx run --name $SANDBOX`) |

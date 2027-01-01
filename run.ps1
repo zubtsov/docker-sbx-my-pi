@@ -222,6 +222,25 @@ if (cfg.provider && cfg.apiKeyEnv && cfg.apiKeyEnv !== cfg.nativeKeyEnv) {
     fs.writeFileSync(modelsPath, JSON.stringify(models, null, 2) + "\n", "utf8");
     changed = true;
   }
+} else if (cfg.provider && cfg.apiKeyEnv && cfg.apiKeyEnv === cfg.nativeKeyEnv) {
+  const modelsPath = path.join(agentDir, "models.json");
+  const models = readJson(modelsPath);
+  const providers = models.providers && typeof models.providers === "object" ? models.providers : null;
+  const providerEntry = providers && providers[cfg.provider] && typeof providers[cfg.provider] === "object" ? providers[cfg.provider] : null;
+  if (
+    providerEntry &&
+    typeof providerEntry.apiKey === "string" &&
+    providerEntry.apiKey.startsWith("`$") &&
+    providerEntry.apiKey !== "`$" + cfg.nativeKeyEnv
+  ) {
+    if (!models["`$schema"]) models["`$schema"] = "https://pi.dev/schemas/models.schema.json";
+    delete providerEntry.apiKey;
+    if (Object.keys(providerEntry).length === 0) delete providers[cfg.provider];
+    else providers[cfg.provider] = providerEntry;
+    models.providers = providers;
+    fs.writeFileSync(modelsPath, JSON.stringify(models, null, 2) + "\n", "utf8");
+    changed = true;
+  }
 }
 
 if (cfg.provider || cfg.model) {
@@ -981,6 +1000,28 @@ function Get-ListeningPidsForPort([int]$Port) {
     return @($found)
 }
 
+function Get-TrackedChildProcesses {
+    param([object[]]$Processes = @())
+    $items = @()
+    foreach ($proc in @($Processes)) {
+        if (-not $proc) { continue }
+        $procId = 0
+        try {
+            if ($proc.HasExited) { continue }
+            $procId = [int]$proc.Id
+        } catch { continue }
+        if ($procId -le 0) { continue }
+        $startUtc = ""
+        try {
+            $startUtc = $proc.StartTime.ToUniversalTime().ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+        } catch {}
+        if ($startUtc) {
+            $items += [ordered]@{ pid = $procId; startUtc = $startUtc }
+        }
+    }
+    return $items
+}
+
 function Get-CleanupScriptText {
     return @'
 param(
@@ -1036,6 +1077,23 @@ function Test-ProcessAlive([int]$ProcId) {
     try {
         $p = Get-Process -Id $ProcId -ErrorAction Stop
         return (-not $p.HasExited)
+    } catch {
+        return $false
+    }
+}
+
+function Test-TrackedProcess([int]$ProcId, [string]$StartUtc) {
+    if ($ProcId -le 0 -or -not $StartUtc) { return $false }
+    try {
+        $p = Get-Process -Id $ProcId -ErrorAction Stop
+        if ($p.HasExited) { return $false }
+        $expected = [DateTime]::Parse(
+            $StartUtc,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            [System.Globalization.DateTimeStyles]::RoundtripKind
+        ).ToUniversalTime()
+        $actual = $p.StartTime.ToUniversalTime()
+        return ([Math]::Abs(($actual - $expected).TotalSeconds) -lt 1.0)
     } catch {
         return $false
     }
@@ -1280,9 +1338,17 @@ try {
         $browserDataDirs += @($state.browserDataDirs | ForEach-Object { [string]$_ } | Where-Object { $_ })
     }
     $sbxExe = if ($state.sbxPath -and (Test-Path -LiteralPath ([string]$state.sbxPath))) { [string]$state.sbxPath } else { "sbx" }
-    $childPids = @()
-    if ($state.childPids) {
-        $childPids = @($state.childPids | ForEach-Object { [int]$_ } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+    $trackedChildren = @()
+    if ($state.childProcesses) {
+        $trackedChildren = @(
+            $state.childProcesses | ForEach-Object {
+                $procId = if ($_.pid) { [int]$_.pid } else { 0 }
+                $startUtc = if ($_.startUtc) { [string]$_.startUtc } else { "" }
+                if ($procId -gt 0 -and $startUtc) {
+                    [pscustomobject]@{ Pid = $procId; StartUtc = $startUtc }
+                }
+            }
+        )
     }
 
     if (-not $isWatchdog) {
@@ -1292,11 +1358,18 @@ try {
     # 1. Stop voice Docker containers first so foreground docker clients exit immediately.
     Stop-VoiceContainers -State $state
 
-    # 2. Terminate tracked host child processes (sbx exec pi-web, docker logs/run).
-    if ($childPids.Count -gt 0) {
-        $remaining = Wait-PidsExit -Pids $childPids -TimeoutSeconds ([Math]::Min([Math]::Max(0, $GraceSeconds), 1))
-        foreach ($id in $remaining) {
-            Stop-ProcessTree -ProcId $id -Force
+    # 2. Terminate tracked host child processes only when PID + start time still match.
+    if ($trackedChildren.Count -gt 0) {
+        $verified = @($trackedChildren | Where-Object { Test-TrackedProcess -ProcId $_.Pid -StartUtc $_.StartUtc })
+        $childPids = @($verified | ForEach-Object { [int]$_.Pid } | Select-Object -Unique)
+        if ($childPids.Count -gt 0) {
+            $remaining = Wait-PidsExit -Pids $childPids -TimeoutSeconds ([Math]::Min([Math]::Max(0, $GraceSeconds), 1))
+            foreach ($id in $remaining) {
+                $entry = $trackedChildren | Where-Object { $_.Pid -eq $id } | Select-Object -First 1
+                if ($entry -and (Test-TrackedProcess -ProcId $entry.Pid -StartUtc $entry.StartUtc)) {
+                    Stop-ProcessTree -ProcId $id -Force
+                }
+            }
         }
     }
 
@@ -1498,15 +1571,21 @@ if (-not $sandboxEntry) {
     $createArgs += @($kitRef, $targetWs)
     & sbx @createArgs
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    sbx policy allow network --sandbox $Sandbox --protocol tcp,udp "**" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Warning "Could not add wildcard outbound network policy for sandbox '$Sandbox' (exit code $LASTEXITCODE)."
-    }
     $sandboxEntry = Get-SandboxEntry -Name $Sandbox
 } elseif ($sandboxEntry.workspaces -and $sandboxEntry.workspaces.Count -gt 0) {
     $mountedWs = [string]$sandboxEntry.workspaces[0]
     if (-not [string]::Equals($mountedWs.TrimEnd('\', '/'), $targetWs.TrimEnd('\', '/'), [System.StringComparison]::OrdinalIgnoreCase)) {
         Write-Host "Note: existing sandbox '$Sandbox' is mounted to '$mountedWs' (not '$targetWs')."
+    }
+}
+
+# Initialize the default network policy on first run instead of granting a wildcard "**" egress rule.
+$policyListing = (sbx policy ls 2>$null) -join "`n"
+if ($policyListing -notmatch '(?m)^local-policy\b') {
+    Write-Host "Initializing global network policy (balanced)..."
+    & sbx policy init balanced | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "Could not initialize global network policy (exit code $LASTEXITCODE)."
     }
 }
 
@@ -1568,6 +1647,7 @@ $sessionState = [ordered]@{
     dockerPath      = $dockerExe
     containers      = @($speechContainer, $voiceContainer)
     childPids       = @()
+    childProcesses  = @()
 }
 Save-SessionState -StateFile $stateFile -State $sessionState
 $watchdogPid = Start-DetachedCleanup -CleanupScript $cleanupScript -StateFile $stateFile -WatchPid $PID
@@ -1586,8 +1666,13 @@ try {
                 $presetKeyEnvs = @($resolvedPreset.KeyEnvs)
                 if ($presetKeyEnvs.Count -gt 0) { $suggestEnv = [string]$presetKeyEnvs[0] }
             }
+            $suggestHeader = switch ($resolvedProvider) {
+                "anthropic" { "x-api-key" }
+                "google" { "x-goog-api-key" }
+                default { "Authorization" }
+            }
             Write-Host "Note: No custom secret found for provider '$resolvedProvider' ($suggestHost). Add your token without saving it to shell history:"
-            Write-Host "  `$t = Read-Host `"$resolvedProvider API token`" -AsSecureString; [Net.NetworkCredential]::new(`"`", `$t).Password | sbx secret set-custom --host $suggestHost --env $suggestEnv --header Authorization --value-stdin; Remove-Variable t"
+            Write-Host "  `$t = Read-Host `"$resolvedProvider API token`" -AsSecureString; [Net.NetworkCredential]::new(`"`", `$t).Password | sbx secret set-custom --host $suggestHost --env $suggestEnv --header $suggestHeader --value-stdin; Remove-Variable t"
         }
     } elseif (-not $hasAnthropicSecret -and -not $hasOtherLlmSecret) {
         Write-Host "Note: No LLM provider secret found in sbx. To use Meta Muse Ember 1.1 without saving the token to shell history, run:"
@@ -1750,6 +1835,15 @@ try {
             "PI_WEB_ALLOWED_HOSTS=127.0.0.1,localhost,host.docker.internal",
             "PI_WEB_APP_NAME=Pi Web Voice"
         )
+        foreach ($forwardVar in @(
+            "PI_NATIVE_PDF",
+            "PI_NATIVE_PDF_MAX_MB",
+            "PI_NATIVE_PDF_MAX_COUNT",
+            "PI_NATIVE_PDF_MAX_TOTAL_MB"
+        )) {
+            $forwardValue = [System.Environment]::GetEnvironmentVariable($forwardVar)
+            if ($forwardValue) { $piWebExecArgs += "$forwardVar=$forwardValue" }
+        }
         if ($usePdfProxy) {
             $piWebExecArgs += @("node", $pdfProxyPath, "--pi-web-bin", $piWebBin, "--port", "$PiWebPort", "--hostname", "0.0.0.0", "--no-open")
         } else {
@@ -1759,6 +1853,7 @@ try {
         $children += $piWebProc
         $sessionState.piWebHostPort = [int]$piWebHostPort
         $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+        $sessionState.childProcesses = @(Get-TrackedChildProcesses -Processes $children)
         Save-SessionState -StateFile $stateFile -State $sessionState
 
         & $sbxExe port publish $Sandbox "${piWebHostPort}:${PiWebPort}/tcp4" | Out-Null
@@ -1874,6 +1969,7 @@ try {
     $voiceLogProc = Start-BackgroundHostProcess -FilePath $dockerExe -ArgumentList $logArgs
     $children += $voiceLogProc
     $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+    $sessionState.childProcesses = @(Get-TrackedChildProcesses -Processes $children)
     Save-SessionState -StateFile $stateFile -State $sessionState
 
     if (-not $NoOpen) {
@@ -1905,6 +2001,7 @@ try {
             $voiceLogProc = Start-BackgroundHostProcess -FilePath $dockerExe -ArgumentList @("logs", "-f", "--tail", "0", $voiceContainer)
             $children += $voiceLogProc
             $sessionState.childPids = @($children | ForEach-Object { [int]$_.Id })
+            $sessionState.childProcesses = @(Get-TrackedChildProcesses -Processes $children)
             Save-SessionState -StateFile $stateFile -State $sessionState
         }
         if ($treatCtrlCAsInput) {

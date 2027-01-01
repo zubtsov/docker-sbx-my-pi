@@ -21,6 +21,7 @@
  */
 
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
@@ -31,7 +32,7 @@ const CLICK_TOOLS = new Set(["click", "click_at"]);
 const NAV_TOOLS = new Set(["navigate_page", "new_page"]);
 const RATE_LIMITED_TOOLS = new Set([...CLICK_TOOLS, ...NAV_TOOLS]);
 const JS_SETTLE_TOOLS = new Set(["navigate_page", "new_page", "click", "click_at", "press_key", "fill_form"]);
-const PAGE_LINE_RE = /^\s*(\d+):\s+(\S+?)(\s+\[selected\])?\s*$/;
+const PAGE_LINE_RE = /^\s*(\d+):\s+(.+?)\s*$/;
 const ALLOWED_CDP_HOSTS = new Set(["host.docker.internal", "127.0.0.1", "localhost", "::1"]);
 const ALLOWED_HTTP_METHODS = new Set(["GET", "PUT", "POST", "HEAD"]);
 const ALLOWED_WS_UPGRADE_HEADERS = new Set([
@@ -47,20 +48,23 @@ const ALLOWED_WS_UPGRADE_HEADERS = new Set([
 const PACKAGE_SPEC_RE = /^chrome-devtools-mcp(?:@[A-Za-z0-9][A-Za-z0-9._+-]*)?$/;
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
-export function isAllowedCdpHttpPath(rawPath) {
-  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
+function normalizedAllowedPathname(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return null;
   // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
-  if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
+  if (/[\r\n\x00-\x1f\x7f\s\\]/.test(rawPath)) return null;
   const pathname = rawPath.split("?", 1)[0];
-  return pathname === "/json" || pathname.startsWith("/json/");
+  if (path.posix.normalize(pathname) !== pathname) return null;
+  return pathname;
+}
+
+export function isAllowedCdpHttpPath(rawPath) {
+  const pathname = normalizedAllowedPathname(rawPath);
+  return Boolean(pathname) && (pathname === "/json" || pathname.startsWith("/json/"));
 }
 
 export function isAllowedCdpWsPath(rawPath) {
-  if (typeof rawPath !== "string" || !rawPath.startsWith("/")) return false;
-  // deno-lint-ignore no-control-regex -- rejecting control chars in a path is the point
-  if (/[\r\n\x00-\x1f\x7f\s]/.test(rawPath)) return false;
-  const pathname = rawPath.split("?", 1)[0];
-  return pathname.startsWith("/devtools/");
+  const pathname = normalizedAllowedPathname(rawPath);
+  return Boolean(pathname) && pathname.startsWith("/devtools/");
 }
 
 function sanitizeHeaderValue(val) {
@@ -131,6 +135,31 @@ function siteKeyFromUrl(rawUrl, pageId = null) {
     } catch { /* best effort */ }
   }
   return pageId != null ? `page:${pageId}` : null;
+}
+
+function parsePageLine(line) {
+  const m = PAGE_LINE_RE.exec(line);
+  if (!m) return null;
+  const id = Number(m[1]);
+  if (!Number.isInteger(id)) return null;
+  let rest = m[2];
+  const selected = /(?:^|\s)\[selected\](?=\s|$)/.test(rest);
+  rest = rest
+    .replace(/\s*\[selected\](?=\s|$)/g, "")
+    .replace(/\s+isolatedContext=\S+/g, "")
+    .replace(/\s+webauthn=\S+/g, "")
+    .trim();
+  let url = null;
+  const parenUrl = /\(([^()\s]+)\)\s*$/.exec(rest);
+  if (parenUrl && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(parenUrl[1])) {
+    url = parenUrl[1];
+  } else if (rest && !/\s/.test(rest)) {
+    url = rest;
+  } else {
+    const inlineUrl = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/\S+)/.exec(rest);
+    if (inlineUrl) url = inlineUrl[1];
+  }
+  return url ? { id, url, selected } : null;
 }
 
 function sleep(ms) {
@@ -270,7 +299,7 @@ function rawHttpForward(host, port, method, reqPath, extraHeaders = {}) {
     let raw = Buffer.alloc(0);
     let settled = false;
 
-    const finish = (headText, bodyBuf) => {
+    const finish = (headText, bodyBuf, alreadyDecoded = false) => {
       if (settled) return;
       settled = true;
       sock.destroy();
@@ -285,8 +314,8 @@ function rawHttpForward(host, port, method, reqPath, extraHeaders = {}) {
         }
       }
       let body = bodyBuf;
-      if ((headers["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
-        body = decodeChunked(body);
+      if (!alreadyDecoded && (headers["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
+        body = decodeChunked(body).body;
         delete headers["transfer-encoding"];
       }
       resolve({ statusCode, headers, body });
@@ -297,6 +326,7 @@ function rawHttpForward(host, port, method, reqPath, extraHeaders = {}) {
       if (sep === -1) {
         if (eof && !settled) {
           settled = true;
+          sock.destroy();
           reject(new Error("Invalid HTTP response from host Chrome CDP"));
         }
         return;
@@ -311,10 +341,15 @@ function rawHttpForward(host, port, method, reqPath, extraHeaders = {}) {
           return;
         }
       } else if (/^transfer-encoding:\s*.*chunked/im.test(headText)) {
-        if (bodyBuf.includes("\r\n0\r\n\r\n") || bodyBuf.subarray(0, 5).toString("ascii") === "0\r\n\r\n") {
-          finish(headText, bodyBuf);
+        const chunked = decodeChunked(bodyBuf);
+        if (chunked.complete) {
+          finish(headText, chunked.body, true);
           return;
         }
+        if (eof) {
+          finish(headText, chunked.body, true);
+        }
+        return;
       }
       if (eof) {
         finish(headText, bodyBuf);
@@ -344,20 +379,26 @@ function rawHttpForward(host, port, method, reqPath, extraHeaders = {}) {
   });
 }
 
-function decodeChunked(buf) {
+export function decodeChunked(buf) {
   const parts = [];
   let offset = 0;
-  while (offset < buf.length) {
+  while (true) {
     const crlf = buf.indexOf("\r\n", offset);
-    if (crlf === -1) break;
+    if (crlf === -1) return { complete: false, body: Buffer.concat(parts) };
     const sizeHex = buf.subarray(offset, crlf).toString("ascii").split(";")[0].trim();
     const size = parseInt(sizeHex, 16);
-    if (!Number.isFinite(size) || size <= 0) break;
+    if (!Number.isFinite(size) || size < 0) {
+      return { complete: true, body: Buffer.concat(parts) };
+    }
     const start = crlf + 2;
+    if (size === 0) {
+      if (buf.length < start + 2) return { complete: false, body: Buffer.concat(parts) };
+      return { complete: true, body: Buffer.concat(parts) };
+    }
+    if (buf.length < start + size + 2) return { complete: false, body: Buffer.concat(parts) };
     parts.push(buf.subarray(start, start + size));
     offset = start + size + 2;
   }
-  return Buffer.concat(parts);
 }
 
 /**
@@ -503,8 +544,11 @@ export class ClickPacer {
     if (name === "select_page" && pid != null) {
       this.selectedPageId = pid;
     } else if (name === "close_page" && pid != null) {
+      const origin = this.pageOrigins.get(pid);
+      if (origin) this.lastActionAt.delete(origin);
       this.pageOrigins.delete(pid);
       this.lastActionAt.delete(`page:${pid}`);
+      if (this.selectedPageId === pid) this.selectedPageId = null;
     }
   }
 
@@ -524,13 +568,36 @@ export class ClickPacer {
   }
 
   updatePagesFromResult(result) {
+    const applyPages = (entries) => {
+      const seen = new Set();
+      for (const entry of entries) {
+        const pid = Number(entry?.id);
+        if (!Number.isInteger(pid) || typeof entry?.url !== "string") continue;
+        seen.add(pid);
+        const origin = siteKeyFromUrl(entry.url, pid);
+        if (origin) this.pageOrigins.set(pid, origin);
+        if (entry.selected) this.selectedPageId = pid;
+      }
+      for (const oldPid of [...this.pageOrigins.keys()]) {
+        if (!seen.has(oldPid)) {
+          this.pageOrigins.delete(oldPid);
+          this.lastActionAt.delete(`page:${oldPid}`);
+        }
+      }
+    };
+
+    if (Array.isArray(result?.structuredContent?.pages)) {
+      applyPages(result.structuredContent.pages);
+      return;
+    }
+
     const content = result?.content;
     if (!Array.isArray(content)) return;
     for (const item of content) {
       if (typeof item?.text !== "string" || !item.text.includes("## Pages")) continue;
       let inPages = false;
       let parsedAny = false;
-      const seen = new Set();
+      const entries = [];
       for (const line of item.text.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (trimmed === "## Pages") {
@@ -539,26 +606,13 @@ export class ClickPacer {
         }
         if (inPages) {
           if (trimmed.startsWith("## ")) break;
-          const m = PAGE_LINE_RE.exec(line);
-          if (!m) continue;
+          const parsed = parsePageLine(line);
+          if (!parsed) continue;
           parsedAny = true;
-          const pid = Number(m[1]);
-          const url = m[2];
-          const selected = Boolean(m[3]);
-          seen.add(pid);
-          const origin = siteKeyFromUrl(url, pid);
-          if (origin) this.pageOrigins.set(pid, origin);
-          if (selected) this.selectedPageId = pid;
+          entries.push(parsed);
         }
       }
-      if (parsedAny) {
-        for (const oldPid of [...this.pageOrigins.keys()]) {
-          if (!seen.has(oldPid)) {
-            this.pageOrigins.delete(oldPid);
-            this.lastActionAt.delete(`page:${oldPid}`);
-          }
-        }
-      }
+      if (parsedAny) applyPages(entries);
     }
   }
 
@@ -615,13 +669,26 @@ async function main() {
   // Track pending user tools/call requests and internal JS-settle probes by JSON-RPC id.
   const pendingCalls = new Map();
   const internalCalls = new Map();
+  const ignoredInternalIds = new Set();
+  const internalPrefix = `__hb_internal_${crypto.randomBytes(8).toString("hex")}_`;
   let internalSeq = 0;
+
+  function rememberIgnoredInternalId(id) {
+    if (ignoredInternalIds.size >= 128) {
+      const oldest = ignoredInternalIds.values().next().value;
+      ignoredInternalIds.delete(oldest);
+    }
+    ignoredInternalIds.add(id);
+  }
 
   function sendInternalToolCall(name, args, hardTimeoutMs) {
     return new Promise((resolve) => {
-      const id = `__hb_internal_${++internalSeq}`;
+      const id = `${internalPrefix}${++internalSeq}`;
       const timer = setTimeout(() => {
-        if (internalCalls.delete(id)) resolve(null);
+        if (internalCalls.delete(id)) {
+          rememberIgnoredInternalId(id);
+          resolve(null);
+        }
       }, hardTimeoutMs);
       internalCalls.set(id, (msg) => {
         clearTimeout(timer);
@@ -681,6 +748,10 @@ async function main() {
           resolveInternal(msg);
           return;
         }
+        if (ignoredInternalIds.has(msg.id)) {
+          ignoredInternalIds.delete(msg.id);
+          return;
+        }
         if (pendingCalls.has(msg.id)) {
           const meta = pendingCalls.get(msg.id);
           pendingCalls.delete(msg.id);
@@ -711,25 +782,43 @@ async function main() {
       const name = msg.params.name;
       const args = msg.params.arguments || {};
       callChain = callChain.then(async () => {
-        pacer.beforeCall(name, args);
-        const siteKey = await pacer.waitIfNeeded(name, args);
-        let resolveDone = () => {};
-        const donePromise = new Promise((res) => {
-          resolveDone = res;
-        });
-        if (msg.id !== undefined) {
-          pendingCalls.set(msg.id, { name, args, siteKey, resolveDone });
-        } else {
-          resolveDone(null);
-        }
-        child.stdin.write(line + "\n");
-        const completed = await donePromise;
-        if (completed) {
-          if (shouldWaitForJsSettle(name, args, completed.msg?.result, cfg)) {
-            const targetPageId = pacer.extractPageId(args);
-            await waitForPageJsSettle(targetPageId);
+        let responseSent = false;
+        try {
+          pacer.beforeCall(name, args);
+          const siteKey = await pacer.waitIfNeeded(name, args);
+          let resolveDone = () => {};
+          const donePromise = new Promise((res) => {
+            resolveDone = res;
+          });
+          if (msg.id !== undefined) {
+            pendingCalls.set(msg.id, { name, args, siteKey, resolveDone });
+          } else {
+            resolveDone(null);
           }
-          process.stdout.write(completed.line + "\n");
+          child.stdin.write(line + "\n");
+          const completed = await donePromise;
+          if (completed) {
+            if (shouldWaitForJsSettle(name, args, completed.msg?.result, cfg)) {
+              const targetPageId = pacer.extractPageId(args);
+              await waitForPageJsSettle(targetPageId);
+            }
+            responseSent = true;
+            process.stdout.write(completed.line + "\n");
+          }
+        } catch (err) {
+          process.stderr.write(`[host-browser-cdp-mcp] tools/call ${name} failed: ${err?.message || err}\n`);
+          if (msg.id !== undefined) {
+            pendingCalls.delete(msg.id);
+            if (!responseSent) {
+              process.stdout.write(
+                JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  error: { code: -32603, message: `host-browser wrapper error: ${err?.message || err}` },
+                }) + "\n"
+              );
+            }
+          }
         }
       });
     } else {
@@ -753,6 +842,10 @@ async function main() {
 
   stdinRl.on("close", () => shutdown(0));
   child.on("exit", (code) => shutdown(code ?? 0));
+  child.on("error", (err) => {
+    process.stderr.write(`[host-browser-cdp-mcp] Failed to start ${cfg.packageSpec}: ${err?.message || err}\n`);
+    shutdown(1);
+  });
   process.on("SIGINT", () => shutdown(0));
   process.on("SIGTERM", () => shutdown(0));
 }

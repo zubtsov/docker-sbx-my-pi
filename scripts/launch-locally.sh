@@ -10,14 +10,15 @@
 #   BROWSER_PORT      Host Chrome CDP port             (default: 9222)
 #   BROWSER_PROFILE   Chrome profile directory         (default: $WORKSPACE/.host-browser)
 #   CHROME_BIN        Chrome executable                (default: auto-detect)
-#   NO_CHROME         1 = do not start/check Chrome    (default: 0)
+#   NO_CHROME         1 = do not launch Chrome when no CDP endpoint exists (default: 0)
+#   ALLOW_FOREIGN_CDP 1 = allow attaching to an existing CDP endpoint from another profile (unsafe, default: 0)
 #   ENV_FILE          File holding the API key         (default: $WORKSPACE/.env)
 #   PROVIDER          Pi provider (meta, deepseek, ...)(default: meta)
 #   MODEL             Pi default model                 (default: provider preset; required for unknown providers)
 #   API_KEY_ENV       Key/env var name for the secret  (default: provider preset; META_KEY_ENV also supported)
 #   SECRET_HOST       Secret target host               (default: provider preset)
 #   MODEL_PROVIDER_HOST Host for provider egress       (default: $SECRET_HOST)
-#   SECRET_HEADER     Secret header                    (default: Authorization)
+#   SECRET_HEADER     Secret header                    (default: provider-aware Authorization/x-api-key/x-goog-api-key)
 #   SKIP_SECRET       1 = do not update the sbx secret (default: 0)
 #   POLICY_PRESET     Global policy preset on first run (default: balanced)
 #   POLICY_ALLOW      Extra hosts to allow (space-sep) (default: $MODEL_PROVIDER_HOST)
@@ -64,7 +65,6 @@ BROWSER_PROFILE="${BROWSER_PROFILE:-$WORKSPACE/.host-browser}"
 NO_CHROME="${NO_CHROME:-0}"
 
 ENV_FILE="${ENV_FILE:-$WORKSPACE/.env}"
-SECRET_HEADER="${SECRET_HEADER:-Authorization}"
 PROVIDER="${PROVIDER:-meta}"
 SKIP_SECRET="${SKIP_SECRET:-0}"
 
@@ -118,6 +118,14 @@ provider_native_key_env() {
   esac
 }
 
+provider_default_secret_header() {
+  case "$1" in
+    anthropic) printf '%s' "x-api-key" ;;
+    google) printf '%s' "x-goog-api-key" ;;
+    *) printf '%s' "Authorization" ;;
+  esac
+}
+
 NATIVE_KEY_ENV="$(provider_native_key_env "$PROVIDER")"
 MODEL="${MODEL:-$(provider_default_model "$PROVIDER")}"
 [ -n "$MODEL" ] || die "MODEL is required for provider '$PROVIDER' (set MODEL=...)"
@@ -132,6 +140,7 @@ if [ -z "${API_KEY_ENV:-}" ]; then
 fi
 SECRET_HOST="${SECRET_HOST:-$(provider_default_host "$PROVIDER")}"
 [ -n "$SECRET_HOST" ] || die "SECRET_HOST is required for provider '$PROVIDER' (set SECRET_HOST=api.example.com)"
+SECRET_HEADER="${SECRET_HEADER:-$(provider_default_secret_header "$PROVIDER")}"
 MODEL_PROVIDER_HOST="${MODEL_PROVIDER_HOST:-$SECRET_HOST}"
 
 case "$API_KEY_ENV" in
@@ -203,8 +212,15 @@ find_chrome() {
 
 ensure_chrome() {
   if cdp_up "$BROWSER_PORT"; then
-    log "Using existing host Chrome CDP on 127.0.0.1:$BROWSER_PORT"
-    return
+    if cdp_profile_matches "$BROWSER_PORT" "$BROWSER_PROFILE"; then
+      log "Using existing host Chrome CDP on 127.0.0.1:$BROWSER_PORT"
+      return
+    fi
+    if [ "${ALLOW_FOREIGN_CDP:-0}" = "1" ]; then
+      warn "Using existing CDP endpoint on port $BROWSER_PORT even though it does not match profile '$BROWSER_PROFILE' (ALLOW_FOREIGN_CDP=1)"
+      return
+    fi
+    die "Port $BROWSER_PORT already serves a CDP endpoint that does not belong to '$BROWSER_PROFILE' (refusing to attach to another Chrome profile). Close it, set BROWSER_PORT to another port, or explicitly set ALLOW_FOREIGN_CDP=1."
   fi
   if [ "$NO_CHROME" = "1" ]; then
     warn "NO_CHROME=1 and no Chrome CDP on port $BROWSER_PORT"
@@ -375,6 +391,24 @@ if (provider && keyEnv && keyEnv !== nativeKeyEnv) {
   providers[provider] = current;
   models.providers = providers;
   fs.writeFileSync(modelsPath, JSON.stringify(models, null, 2) + "\n", "utf8");
+} else if (provider && keyEnv && keyEnv === nativeKeyEnv) {
+  const modelsPath = path.join(dir, "models.json");
+  const models = readJson(modelsPath);
+  const providers = models.providers && typeof models.providers === "object" ? models.providers : null;
+  const current = providers && providers[provider] && typeof providers[provider] === "object" ? providers[provider] : null;
+  if (
+    current &&
+    typeof current.apiKey === "string" &&
+    current.apiKey.startsWith("$") &&
+    current.apiKey !== "$" + nativeKeyEnv
+  ) {
+    if (!models["$schema"]) models["$schema"] = "https://pi.dev/schemas/models.schema.json";
+    delete current.apiKey;
+    if (Object.keys(current).length === 0) delete providers[provider];
+    else providers[provider] = current;
+    models.providers = providers;
+    fs.writeFileSync(modelsPath, JSON.stringify(models, null, 2) + "\n", "utf8");
+  }
 }
 
 console.log("configured");
@@ -392,8 +426,11 @@ ensure_pi_web() {
   fi
   local url="http://127.0.0.1:$UI_PORT/"
   if http_up "$url"; then
-    log "Pi Web already reachable at $url"
-    return
+    if [ "$PI_WEB_PDF_PROXY" = "0" ] || pi_web_has_pdf_proxy "$url"; then
+      log "Pi Web already reachable at $url"
+      return
+    fi
+    log "Pi Web at $url is not running the PDF staging proxy; restarting it"
   fi
   log "Starting Pi Web in sandbox '$SANDBOX' ($UI_PORT -> $PI_WEB_PORT)"
   local pdf_proxy="/home/agent/.local/bin/pi-web-pdf-proxy.mjs"
@@ -404,18 +441,24 @@ ensure_pi_web() {
   fi
   sbx exec --no-progress "$SANDBOX" pi-web stop --port "$PI_WEB_PORT" >/dev/null 2>&1 || true
   mkdir -p "$(dirname "$PI_WEB_LOG")"
+  local pi_web_env=(
+    env
+    PI_WEB_HOSTNAME=0.0.0.0 "PORT=$PI_WEB_PORT"
+    PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1
+    "PI_WEB_ALLOWED_HOSTS=$PI_WEB_ALLOWED_HOSTS"
+  )
+  local forward_var
+  for forward_var in PI_NATIVE_PDF PI_NATIVE_PDF_MAX_MB PI_NATIVE_PDF_MAX_COUNT PI_NATIVE_PDF_MAX_TOTAL_MB; do
+    if [ -n "${!forward_var:-}" ]; then
+      pi_web_env+=("$forward_var=${!forward_var}")
+    fi
+  done
   if [ "$use_pdf_proxy" = "1" ]; then
-    nohup sbx exec --no-progress "$SANDBOX" env \
-      PI_WEB_HOSTNAME=0.0.0.0 PORT="$PI_WEB_PORT" \
-      PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
-      PI_WEB_ALLOWED_HOSTS="$PI_WEB_ALLOWED_HOSTS" \
+    nohup sbx exec --no-progress "$SANDBOX" "${pi_web_env[@]}" \
       node "$pdf_proxy" --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
       </dev/null >"$PI_WEB_LOG" 2>&1 &
   else
-    nohup sbx exec --no-progress "$SANDBOX" env \
-      PI_WEB_HOSTNAME=0.0.0.0 PORT="$PI_WEB_PORT" \
-      PI_WEB_NO_OPEN=1 PI_WEB_SKIP_VERSION_CHECK=1 \
-      PI_WEB_ALLOWED_HOSTS="$PI_WEB_ALLOWED_HOSTS" \
+    nohup sbx exec --no-progress "$SANDBOX" "${pi_web_env[@]}" \
       pi-web --port "$PI_WEB_PORT" --hostname 0.0.0.0 --no-open \
       </dev/null >"$PI_WEB_LOG" 2>&1 &
   fi

@@ -10,7 +10,58 @@ require_cmd() {
 }
 
 http_up() {
-  curl -s -o /dev/null --max-time 2 "$1" >/dev/null 2>&1
+  curl -fsS -o /dev/null --max-time 2 "$1" >/dev/null 2>&1
+}
+
+pi_web_has_pdf_proxy() {
+  curl -s -D - -o /dev/null --max-time 2 "$1" 2>/dev/null | tr -d '\r' | grep -qi '^x-my-pi-pdf-proxy: *1$'
+}
+
+cdp_profile_matches() {
+  local port="$1" expected="$2" lines cmdline required_port actual_dir actual_norm expected_norm
+  [ -n "$port" ] && [ -n "$expected" ] || return 1
+  expected_norm="$(cd "$expected" 2>/dev/null && pwd -P || printf '%s' "$expected")"
+  expected_norm="${expected_norm%/}"
+  lines="$(ps -axww -o command= 2>/dev/null || true)"
+  [ -n "$lines" ] || return 1
+  while IFS= read -r cmdline; do
+    case "$cmdline" in
+      *chrome*|*Chrome*|*chromium*) ;;
+      *) continue ;;
+    esac
+    if ! printf '%s\n' "$cmdline" | grep -Eq -- "--remote-debugging-port(=|[[:space:]])${port}([[:space:]]|\$)"; then
+      continue
+    fi
+    if [[ "$cmdline" =~ --user-data-dir=\"([^\"]+)\" ]]; then
+      actual_dir="${BASH_REMATCH[1]}"
+    elif [[ "$cmdline" =~ --user-data-dir=\'([^\']+)\' ]]; then
+      actual_dir="${BASH_REMATCH[1]}"
+    elif [[ "$cmdline" == *--user-data-dir=* ]]; then
+      actual_dir="${cmdline#*--user-data-dir=}"
+      actual_dir="${actual_dir%% --*}"
+      actual_dir="${actual_dir% }"
+      actual_dir="${actual_dir%\"}"
+      actual_dir="${actual_dir#\"}"
+      actual_dir="${actual_dir%\'}"
+      actual_dir="${actual_dir#\'}"
+    elif [[ "$cmdline" == *"--user-data-dir "* ]]; then
+      actual_dir="${cmdline#*--user-data-dir }"
+      actual_dir="${actual_dir%% --*}"
+      actual_dir="${actual_dir% }"
+      actual_dir="${actual_dir%\"}"
+      actual_dir="${actual_dir#\"}"
+      actual_dir="${actual_dir%\'}"
+      actual_dir="${actual_dir#\'}"
+    else
+      continue
+    fi
+    actual_norm="$(cd "$actual_dir" 2>/dev/null && pwd -P || printf '%s' "$actual_dir")"
+    actual_norm="${actual_norm%/}"
+    if [ -n "$actual_norm" ] && { [ "$actual_norm" = "$expected_norm" ] || [ "$actual_norm" = "${expected%/}" ]; }; then
+      return 0
+    fi
+  done <<< "$lines"
+  return 1
 }
 
 cdp_up() {
